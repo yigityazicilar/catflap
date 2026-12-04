@@ -82,15 +82,24 @@ public struct AgentPaths: Sendable {
 /// when the lock is let go of while such a child is starting, a start at that exact moment is
 /// refused once as already running. A POSIX record lock would avoid that, but it is dropped
 /// whenever this process closes any descriptor of the file, as the disk audit does.
+/// Offline commands pass `settle` to ride out that moment: a refusal is retried until it has
+/// lasted that long, so only a lock still held after it means another agent or command runs.
 public final class AgentLock: @unchecked Sendable {
+    /// What offline configuration commands wait out before reporting `alreadyRunning`.
+    public static let offlineSettle: Duration = .milliseconds(250)
     private let fd: Int32
-    public init(paths: AgentPaths) throws {
+    public init(paths: AgentPaths, settle: Duration = .zero) throws {
         try AgentPaths.secureFile(paths.lock)
         let descriptor = open(paths.lock.path, O_RDWR | O_NOFOLLOW | O_CLOEXEC)
         guard descriptor >= 0 else { throw AgentError.storage }
-        guard flock(descriptor, LOCK_EX | LOCK_NB) == 0 else {
-            close(descriptor)
-            throw AgentError.alreadyRunning
+        let deadline = ContinuousClock.now + settle
+        while flock(descriptor, LOCK_EX | LOCK_NB) != 0 {
+            let refused = errno == EWOULDBLOCK
+            guard errno == EINTR || (refused && ContinuousClock.now < deadline) else {
+                close(descriptor)
+                throw AgentError.alreadyRunning
+            }
+            if refused { usleep(10_000) }
         }
         fd = descriptor
     }

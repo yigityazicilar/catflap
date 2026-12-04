@@ -52,11 +52,17 @@ enum DesktopEntry {
         let safe = argument.allSatisfy { $0.isLetter || $0.isNumber || "/-_.+".contains($0) }
         if safe { return argument }
         var quoted = "\""
-        for character in argument {
+        // Literal percent signs must not become Exec field codes.
+        for character in argument.replacingOccurrences(of: "%", with: "%%") {
             if "\"`$\\".contains(character) { quoted.append("\\") }
             quoted.append(character)
         }
-        return quoted + "\""
+        quoted += "\""
+        // Exec quoting is decoded after the desktop key-file string layer.
+        return quoted.replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\n", with: "\\n")
+            .replacingOccurrences(of: "\r", with: "\\r")
+            .replacingOccurrences(of: "\t", with: "\\t")
     }
 
     /// A Name value: one line, no control characters, no field codes, at most 64 characters.

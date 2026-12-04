@@ -10,6 +10,13 @@ protocol ClipboardSource: AnyObject {
     var passwordManagerFrontmost: Bool { get }
     var access: String { get }
     func content(type: String, kind: ClipboardKind, limit: Int) throws -> ClipboardContent
+    /// The raw Follow origin marker of the current copy, if it carries one; read behind the
+    /// same marker gate as the content and under the same change count.
+    func originMarker(limit: Int) throws -> Data?
+}
+
+extension ClipboardSource {
+    func originMarker(limit: Int) throws -> Data? { nil }
 }
 
 enum ClipboardReadFailure: Error { case changed, unavailable, oversize }
@@ -73,6 +80,18 @@ final class SystemClipboardSource: ClipboardSource {
         guard board.changeCount == count else { throw ClipboardReadFailure.changed }
         let mime = kind == .image ? (type == "public.png" ? "image/png" : "image/jpeg") : "text/plain"
         return ClipboardContent(kind: kind, data: data, mime: mime)
+    }
+    func originMarker(limit: Int) throws -> Data? {
+        let count = board.changeCount
+        let items = board.pasteboardItems ?? []
+        let types = items.flatMap { $0.types.map(\.rawValue) }
+        guard !ClipboardWatcher.isMarked(types, frontmost: passwordManagerFrontmost),
+              board.changeCount == count else { throw ClipboardReadFailure.changed }
+        let type = NSPasteboard.PasteboardType(ClipboardOrigin.macType)
+        guard let item = items.first(where: { $0.types.contains(type) }) else { return nil }
+        guard let data = item.data(forType: type) else { throw ClipboardReadFailure.unavailable }
+        guard board.changeCount == count else { throw ClipboardReadFailure.changed }
+        return data.count <= limit ? data : Data()
     }
 }
 
@@ -157,15 +176,23 @@ final class ClipboardWatcher {
         // Every copy invalidates a previous Keep candidate, even an unsupported one.
         let (type, kind) = selection ?? ("", .text)
         do {
-            _ = try await history.ingest(offeredTypes: types, passwordManagerFrontmost: marked, kind: kind) {
+            _ = try await history.ingestOffer(offeredTypes: types, passwordManagerFrontmost: marked, kind: kind) {
                 try await MainActor.run {
                     guard !Task.isCancelled, selection != nil, self.source.changeCount == count,
                           !Self.isMarked(self.source.offeredTypes, frontmost: self.source.passwordManagerFrontmost)
                     else { throw ClipboardReadFailure.changed }
+                    // Origin and body come from the same change: a copy that moved between the
+                    // two reads is dropped, never stored with another copy's origin.
+                    var origin: ClipboardOrigin?
+                    if types.contains(ClipboardOrigin.macType), let marker = try self.source.originMarker(limit: 4096) {
+                        // An undecodable marker stays in the types, so the copy is still never
+                        // followed on; it is just not attributed to a device.
+                        origin = try? JSONDecoder().decode(ClipboardOrigin.self, from: marker)
+                    }
                     let value = try self.source.content(type: type, kind: kind,
                         limit: kind == .image ? ClipboardHistory.imageLimit : ClipboardHistory.textLimit)
                     guard self.source.changeCount == count else { throw ClipboardReadFailure.changed }
-                    return value
+                    return CapturedClipboardOffer(content: value, origin: origin)
                 }
             }
             unsettled = nil

@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Action
+Name=Send with Catflap
+Icon=io.github.yigityazicilar.Catflap
+Profiles=send;
+
+[X-Action-Profile send]
+Name=Send selected files or folders
+MimeTypes=all/all;
+SelectionCount=>0
+Exec=catflap ui invoke attach %F

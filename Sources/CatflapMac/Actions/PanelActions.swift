@@ -46,6 +46,9 @@ final class PanelActions {
     private(set) var settings = MacSettings()
     private(set) var settingsWindow: SettingsWindowController?
     private(set) var pairingWindow: PairingWindowController?
+    private(set) var setupWindow: SetupWindowController?
+    /// Where the first-run setup was shown; set when its window closes, by Done or otherwise.
+    static let setupShownKey = "mac.setup_shown"
     private(set) var settingsMessage = ""
     /// The last sentence an action ended with: a refusal, or what happened.
     private(set) var message = ""
@@ -66,6 +69,9 @@ final class PanelActions {
     /// The paired devices as last read, for the settings window while a read fails.
     private var knownDevices: [DeviceSummary] = []
     private var stopped = false
+    /// Follow's authority. Every write to the clipboard takes a lease from it first, so a Copy
+    /// never lands over a newer followed copy, and a followed copy never over a newer Copy.
+    private(set) var follow: FollowService?
     /// The registration `ui invoke test-hold-shortcut` made; test hooks only.
     var testHeldShortcut: HotKeyRegistrar.Registration?
 
@@ -87,6 +93,8 @@ final class PanelActions {
     }
 
     private func install() async {
+        follow = await runtime.service(FollowService.self)
+        pairing.follow = follow
         settings = await MacSettings.load(from: runtime.store)
         await refreshDevices()
         controller.actions = self
@@ -103,6 +111,21 @@ final class PanelActions {
         history.onRead = { [weak self] in self?.updateMoving() }
         await history.start()
         await registerCommands()
+        await firstRun()
+    }
+
+    /// The first launch of Catflap.app: clipboard history stays off until the person has read
+    /// what it keeps and turned it on, and the setup window says so. An upgrade that already
+    /// has history or devices keeps history as it was; it sees the window once all the same.
+    /// Test agents and a bare `catflap agent` never show it.
+    private func firstRun() async {
+        guard Notifier.canDeliver, !MacTestHooks.on,
+              (try? await runtime.store.setting(Self.setupShownKey)) == nil else { return }
+        if let clipboard = await runtime.service(ClipboardHistory.self),
+           (try? await clipboard.items())?.isEmpty ?? false, knownDevices.isEmpty {
+            try? await clipboard.setPaused(true)
+        }
+        showSetup()
     }
 
     func stop() {
@@ -114,6 +137,9 @@ final class PanelActions {
         releaseTestHeldShortcut()
         settingsWindow?.close()
         pairingWindow?.close()
+        // Quitting mid-setup is not finishing it: the window comes back at the next launch.
+        setupWindow?.actions = nil
+        setupWindow?.close()
         if controller.actions === self { controller.actions = nil }
         NSApplication.shared.servicesProvider = nil
     }
@@ -133,7 +159,27 @@ final class PanelActions {
             deviceNames = Dictionary(list.map { ($0.id, $0.name) }, uniquingKeysWith: { first, _ in first })
             if let chosen = chosenDevice, deviceNames[chosen] == nil { chosenDevice = nil }
         }
-        if let window = settingsWindow { window.render(settings, devices: knownDevices, message: settingsMessage) }
+        if let window = settingsWindow {
+            window.render(settings, devices: knownDevices, message: settingsMessage)
+            await refreshFollow()
+        }
+    }
+
+    /// Reads Follow's target and each paired device's choices for the settings window. A
+    /// device whose choices cannot be read shows none, rather than a guess.
+    func refreshFollow() async {
+        guard let window = settingsWindow else { return }
+        let target = try? await runtime.handle(ControlRequest("follow")).decode(FollowSettings.self).target
+        var choices: [String: FollowChoices] = [:]
+        for device in knownDevices {
+            let permission = try? await runtime.handle(ControlRequest("follow.permission", arguments: ["device_id": device.id])).decode(FollowSettings.self)
+            let links = try? await runtime.handle(ControlRequest("links.policy", arguments: ["device_id": device.id])).decode(FollowSettings.self)
+            if let permission, let links {
+                choices[device.id] = FollowChoices(permission: permission.permission ?? .unset, openPolicy: links.openPolicy ?? .ask)
+            }
+        }
+        guard !stopped else { return }
+        window.renderFollow(target: target, devices: knownDevices, settings: choices)
     }
 
     /// The paired devices as the store lists them now; nil when they could not be read.
@@ -202,6 +248,48 @@ final class PanelActions {
     func panelCopy(_ rowID: String) { rowAction("Cannot copy it") { await $0.copy(rowID: rowID) } }
     func panelDelete(_ rowID: String) { rowAction("Cannot delete it") { await $0.delete(rowID: rowID) } }
     func panelReveal(_ rowID: String) { rowAction("Cannot show the file") { await $0.reveal(rowID: rowID) } }
+    func panelOpen(_ rowID: String) { rowAction("Cannot open the link") { await $0.open(rowID: rowID) } }
+
+    /// "Open on <device>": the link goes to that device to be opened there, asking first
+    /// unless its person chose to open this Mac's links without asking.
+    func panelOpenThere(_ url: URL, on deviceID: String, keep: Bool) {
+        lastPanelSend = Task { [weak self] () -> Result<SendStart, ActionRefusal> in
+            guard let self else { return .failure(ActionRefusal(message: "Catflap is stopping.")) }
+            let outcome = await self.openThere(url, on: deviceID, keep: keep)
+            switch outcome {
+            case .success: self.controller.viewFilterChanged("")
+            case .failure(let refusal): self.sendFailed(title: "Not sent to \(self.name(of: deviceID))", body: refusal.message)
+            }
+            return outcome
+        }
+    }
+
+    func openThere(_ url: URL, on deviceID: String, keep: Bool) async -> Result<SendStart, ActionRefusal> {
+        guard let normalized = LinkNormalizer.normalize(url.absoluteString) else {
+            return .failure(ActionRefusal(message: "Only one http or https link can be opened on another device."))
+        }
+        let response = await runtime.handle(ControlRequest("transfers.send", arguments: [
+            "device_ids": deviceID, "text": normalized.absoluteString, "intent": "open",
+            "keep": keep ? "true" : "false", "wait": "false"]))
+        guard response.ok, let batch = try? response.decode(TransferBatch.self) else {
+            return .failure(ActionRefusal(message: response.error ?? "Not sent."))
+        }
+        let rows = batch.transfers
+        guard !rows.isEmpty else { return .failure(ActionRefusal(message: batch.refused.first?.error ?? "Not sent.")) }
+        started(rows, to: deviceID)
+        message = "Sent to open on \(name(of: deviceID))."
+        return .success(SendStart(rows: rows))
+    }
+
+    /// Open on a received link: asks first on this Mac unless its sender's links open without
+    /// asking. The question, or the browser, comes from Follow's desktop side.
+    func open(rowID: String) async -> ActionRefusal? {
+        let (device, id) = Self.split(rowID)
+        let response = await runtime.handle(ControlRequest("open", arguments: ["device_id": device, "id": id]))
+        guard response.ok else { return ActionRefusal(message: response.error ?? "That link cannot be opened.") }
+        message = "Opening the link."
+        return nil
+    }
 
     private func rowAction(_ title: String, _ body: @escaping @Sendable @MainActor (PanelActions) async -> ActionRefusal?) {
         lastRowAction = Task { [weak self] in
@@ -345,6 +433,13 @@ final class PanelActions {
 
     /// Puts a list row on the clipboard: a history row by `device/id`, a clipboard row by id.
     func copy(rowID: String) async -> ActionRefusal? {
+        // Admitted before the content is fetched: a copy that arrives meanwhile wins.
+        let lease = follow?.admitLocalCopy()
+        var written = true
+        func write(_ body: () -> Void) {
+            guard let lease else { body(); return }
+            written = lease.commit(body) == .committed
+        }
         do {
             if rowID.contains("/") {
                 let (device, id) = Self.split(rowID)
@@ -360,9 +455,9 @@ final class PanelActions {
                     // clipboard history, Catflap's own included, reads or keeps it. This is the
                     // Copy of the row, of the notification, and of received text put on the
                     // clipboard on arrival.
-                    PasteboardWriter.write(text: text, concealed: !record.keep)
+                    write { PasteboardWriter.write(text: text, concealed: !record.keep) }
                 } else if let path = record.path, FileManager.default.fileExists(atPath: path) {
-                    PasteboardWriter.write(files: [URL(fileURLWithPath: path)])
+                    write { PasteboardWriter.write(files: [URL(fileURLWithPath: path)]) }
                 } else {
                     return ActionRefusal(message: "That file is not on this Mac any more.")
                 }
@@ -372,16 +467,17 @@ final class PanelActions {
                 }
                 let item = try await clipboard.item(id: rowID)
                 switch item.kind {
-                case .text, .url: PasteboardWriter.write(text: item.text ?? "")
-                case .image: PasteboardWriter.write(image: item.content, mime: item.mime)
+                case .text, .url: write { PasteboardWriter.write(text: item.text ?? "") }
+                case .image: write { PasteboardWriter.write(image: item.content, mime: item.mime) }
                 case .files:
                     let urls = (item.text ?? "").split(whereSeparator: \.isNewline).compactMap { URL(string: String($0)) }.filter(\.isFileURL)
-                    PasteboardWriter.write(files: urls)
+                    write { PasteboardWriter.write(files: urls) }
                 }
             }
         } catch {
             return ActionRefusal(message: Self.sentence(error))
         }
+        guard written else { return ActionRefusal(message: "A newer copy is already on the clipboard.") }
         message = "Copied."
         return nil
     }
@@ -478,6 +574,17 @@ final class PanelActions {
 
     // MARK: Windows
 
+    func showSetup() {
+        let window = setupWindow ?? {
+            let made = SetupWindowController(panelKeys: panelShortcut.keys)
+            made.actions = self
+            return made
+        }()
+        setupWindow = window
+        if controller.snapshot().visible { _ = controller.invoke("hide") }
+        window.show()
+    }
+
     func showSettings() {
         let window = settingsWindow ?? makeSettingsWindow()
         settingsWindow = window
@@ -569,10 +676,12 @@ final class PanelActions {
         case .arrived(let row):
             let from = name(of: row.deviceID)
             let fileName = row.path.map { URL(fileURLWithPath: $0).lastPathComponent } ?? row.targetName
-            notifier.arrived(kind: row.kind, text: row.text, fileName: fileName, path: row.path, deviceID: row.deviceID, id: row.id, from: from)
+            notifier.arrived(kind: row.kind, text: row.text, fileName: fileName, path: row.path, deviceID: row.deviceID, id: row.id, from: from,
+                             openable: row.intent == "deliver" && row.openable)
             controller.showArrived()
-            // Received text goes on the clipboard only when the person turned that on.
-            if row.kind == "text" && settings.receivedTextToClipboard {
+            // Received text goes on the clipboard only when the person turned that on. A followed
+            // copy or a link sent to be opened never does: Follow's own consent decides those.
+            if row.kind == "text" && row.intent != "follow" && row.intent != "open" && settings.receivedTextToClipboard {
                 Task { _ = await self.copy(rowID: row.deviceID + "/" + row.id) }
             }
         case .sent(let row):
@@ -595,6 +704,8 @@ final class PanelActions {
             case .copy(let device, let id): _ = await copy(rowID: device + "/" + id)
             case .reveal(let path): NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
             case .retry(let device, let id): _ = await retry(deviceID: device, id: id)
+            case .open(let device, let id):
+                if let refusal = await open(rowID: device + "/" + id) { notifier.problem(title: "Cannot open the link", body: refusal.message) }
             }
         }
     }
@@ -629,6 +740,16 @@ extension PanelActions: SettingsWindowActions {
     }
 
     func settingsPair() { showPairing() }
+    func settingsShowSetup() { showSetup() }
+
+    func settingsFollow(_ command: String, _ arguments: [String: String]) {
+        Task {
+            let response = await runtime.handle(ControlRequest(command, arguments: arguments))
+            settingsMessage = response.ok ? "" : "Could not change that choice."
+            if let window = settingsWindow { window.render(settings, devices: knownDevices, message: settingsMessage) }
+            await refreshFollow()
+        }
+    }
 }
 
 extension PanelActions: PairingWindowActions {
@@ -637,5 +758,40 @@ extension PanelActions: PairingWindowActions {
     func pairingCopyCode() { _ = pairing.copyCode() }
     func pairingConfirm() { pairing.confirm() }
     func pairingDecline() { pairing.decline() }
+}
+extension PanelActions: SetupWindowActions {
+    func setupHistory(_ on: Bool) {
+        Task {
+            _ = await setPaused(!on)
+            setupRefresh()
+        }
+    }
+
+    func setupAskNotifications() {
+        Task {
+            await notifier.askPermission()
+            setupRefresh()
+        }
+    }
+
+    func setupLogin(_ on: Bool) {
+        if let refusal = LoginItem.set(on) { settingsMessage = refusal }
+        settings.startAtLogin = LoginItem.state
+        setupRefresh()
+    }
+
+    func setupFinished() {
+        Task { try? await runtime.store.setSetting(Self.setupShownKey, value: "1") }
+    }
+
+    func setupRefresh() {
+        Task {
+            let paused = await runtime.service(ClipboardHistory.self)?.isPaused() ?? false
+            let notifications = await notifier.permission()
+            let state = SetupState(history: !paused, notifications: notifications,
+                                   pasteboard: SystemClipboardSource().access, login: LoginItem.state)
+            setupWindow?.render(state)
+        }
+    }
 }
 #endif

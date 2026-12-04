@@ -14,11 +14,15 @@ public struct AgentStatus: Codable, Sendable {
     public var clipboardCapture: String = "unsupported"
     /// macOS only: NSPasteboard's access behaviour for this process, absent elsewhere.
     public var pasteboardAccess: String? = nil
+    /// Linux only, with a desktop: whether the agent can place copies on the clipboard
+    /// (`active`, `fallback`, `unsupported` or `failed`, also after a lost connection).
+    public var clipboardPublish: String? = nil
     enum CodingKeys: String, CodingKey {
         case running, build, desktop
         case deviceID = "device_id", schemaVersion = "schema_version"
         case serverRunning = "server_running", pairedDevices = "paired_devices"
         case clipboardCapture = "clipboard_capture", pasteboardAccess = "pasteboard_access"
+        case clipboardPublish = "clipboard_publish"
     }
 }
 /// What the platform module (CatflapLinux, CatflapMac) reports about the desktop it runs on.
@@ -27,8 +31,11 @@ public struct PlatformStatus: Sendable, Equatable {
     public var desktop: String
     public var clipboardCapture: String
     public var pasteboardAccess: String?
-    public init(desktop: String = "unsupported", clipboardCapture: String = "unsupported", pasteboardAccess: String? = nil) {
+    public var clipboardPublish: String?
+    public init(desktop: String = "unsupported", clipboardCapture: String = "unsupported", pasteboardAccess: String? = nil,
+                clipboardPublish: String? = nil) {
         self.desktop = desktop; self.clipboardCapture = clipboardCapture; self.pasteboardAccess = pasteboardAccess
+        self.clipboardPublish = clipboardPublish
     }
 }
 public struct UIState: Codable, Sendable {
@@ -59,12 +66,25 @@ public actor AgentRuntime {
     public typealias Handler = @Sendable (ControlRequest) async throws -> ControlResponse
     private var handlers: [String: Handler] = [:]
     private var services: [ObjectIdentifier: any Sendable] = [:]
+    private nonisolated let consentService = Mutex<FollowService?>(nil)
+    /// Synchronous admission fence: PeerService calls this before its first suspension.
+    nonisolated func fenceConsent(deviceID: String) -> FollowService? {
+        let follow = consentService.withLock { $0 }
+        follow?.fenceDevice(deviceID)
+        return follow
+    }
+    nonisolated func pairedConsent(deviceID: String) {
+        consentService.withLock { $0 }?.pairedDevice(deviceID)
+    }
     public init(paths: AgentPaths) throws {
         store = try Store(paths: paths)
         identityServer = try IdentityServer(persistence: IdentityStore(paths: paths))
     }
     /// Hands a long-lived service to the features installed after this one. One per type.
-    public func provide<Service: Sendable>(_ service: Service) { services[ObjectIdentifier(Service.self)] = service }
+    public func provide<Service: Sendable>(_ service: Service) {
+        services[ObjectIdentifier(Service.self)] = service
+        if let follow = service as? FollowService { consentService.withLock { $0 = follow } }
+    }
     /// The service of this type an earlier feature provided, if any.
     public func service<Service: Sendable>(_ type: Service.Type = Service.self) -> Service? {
         services[ObjectIdentifier(type)] as? Service
@@ -96,6 +116,7 @@ public actor AgentRuntime {
                 status.schemaVersion = try await store.schemaVersion()
                 status.clipboardCapture = platform.clipboardCapture
                 status.pasteboardAccess = platform.pasteboardAccess
+                status.clipboardPublish = platform.clipboardPublish
                 return try ControlResponse(value: status)
             case "devices": return try ControlResponse(value: try await store.devices().map(DeviceSummary.init))
             case "history": return try ControlResponse(value: try await store.history(search: request.arguments["search"]))

@@ -153,4 +153,17 @@ final class PanelTextTests: XCTestCase {
         XCTAssertEqual(PanelText.filter([row, other], by: "NOTES"), [row])
         XCTAssertEqual(PanelText.filter([row, other], by: " "), [row, other])
     }
+
+    func testOpenThereIsOfferedOnlyForOneLinkWithNothingElseToSend() {
+        let link = "https://example.org/a"
+        XCTAssertNil(PanelText.openThereURL(text: link, selected: nil, attachments: [], device: nil), "no device to open it on")
+        XCTAssertEqual(PanelText.openThereURL(text: link, selected: nil, attachments: [], device: device)?.absoluteString, link)
+        XCTAssertEqual(PanelText.openThereURL(text: " HTTPS://Example.org:443/a\n", selected: nil, attachments: [], device: device)?.absoluteString, link)
+        for text in ["two https://a.example https://b.example", "ftp://example.org/x", "just words", ""] {
+            XCTAssertNil(PanelText.openThereURL(text: text, selected: nil, attachments: [], device: device), text)
+        }
+        XCTAssertNil(PanelText.openThereURL(text: link, selected: row, attachments: [], device: device), "a selected row is what would be sent")
+        XCTAssertNil(PanelText.openThereURL(text: link, selected: nil, attachments: ["file:///tmp/x"], device: device),
+                     "attached files are what would be sent")
+    }
 }

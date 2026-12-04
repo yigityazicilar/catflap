@@ -15,11 +15,14 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
         case copy(deviceID: String, id: String)
         case reveal(String)
         case retry(deviceID: String, id: String)
+        /// A received link: Open asks to open it on this Mac; its notification offers Copy too.
+        case open(deviceID: String, id: String)
         var key: String {
             switch self {
             case .copy: "copy"
             case .reveal: "reveal"
             case .retry: "retry"
+            case .open: "open"
             }
         }
 
@@ -27,16 +30,21 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
         /// Notification Center, across restarts of the agent too.
         var userInfo: [String: String] {
             switch self {
-            case .copy(let deviceID, let id), .retry(let deviceID, let id): ["action": key, "device_id": deviceID, "id": id]
+            case .copy(let deviceID, let id), .retry(let deviceID, let id), .open(let deviceID, let id):
+                ["action": key, "device_id": deviceID, "id": id]
             case .reveal(let path): ["action": key, "path": path]
             }
         }
 
         init?(userInfo info: [String: String]) {
             switch info["action"] {
-            case "copy", "retry":
+            case "copy", "retry", "open":
                 guard let deviceID = info["device_id"], let id = info["id"] else { return nil }
-                self = info["action"] == "copy" ? .copy(deviceID: deviceID, id: id) : .retry(deviceID: deviceID, id: id)
+                switch info["action"] {
+                case "copy": self = .copy(deviceID: deviceID, id: id)
+                case "retry": self = .retry(deviceID: deviceID, id: id)
+                default: self = .open(deviceID: deviceID, id: id)
+                }
             case "reveal":
                 guard let path = info["path"] else { return nil }
                 self = .reveal(path)
@@ -72,20 +80,41 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
         let copy = UNNotificationAction(identifier: "copy", title: "Copy", options: [])
         let reveal = UNNotificationAction(identifier: "reveal", title: "Reveal", options: [])
         let retry = UNNotificationAction(identifier: "retry", title: "Retry", options: [])
+        let open = UNNotificationAction(identifier: "open", title: "Open", options: [])
         center.setNotificationCategories([
             UNNotificationCategory(identifier: "copy", actions: [copy], intentIdentifiers: [], options: []),
             UNNotificationCategory(identifier: "reveal", actions: [reveal], intentIdentifiers: [], options: []),
             UNNotificationCategory(identifier: "retry", actions: [retry], intentIdentifiers: [], options: []),
+            UNNotificationCategory(identifier: "open", actions: [open, copy], intentIdentifiers: [], options: []),
         ])
-        // Asked once; macOS shows its prompt the first time only, and remembers the answer.
-        center.requestAuthorization(options: [.alert]) { _, _ in }
+        // Not asked here: the first-run setup asks when the person presses its button, so the
+        // prompt comes from something they did, not from a launch.
+    }
+
+    /// `allowed`, `denied`, `not_asked`, or `unavailable` outside an app bundle.
+    func permission() async -> String {
+        guard let center else { return "unavailable" }
+        switch await center.notificationSettings().authorizationStatus {
+        case .authorized, .provisional, .ephemeral: return "allowed"
+        case .denied: return "denied"
+        case .notDetermined: return "not_asked"
+        @unknown default: return "not_asked"
+        }
+    }
+
+    /// Shows macOS's own question; it appears only while the answer is not yet given.
+    func askPermission() async {
+        guard let center else { return }
+        _ = try? await center.requestAuthorization(options: [.alert])
     }
 
     /// Text or a file arrived from `device`.
-    func arrived(kind: String, text: String?, fileName: String?, path: String?, deviceID: String, id: String, from device: String) {
+    func arrived(kind: String, text: String?, fileName: String?, path: String?, deviceID: String, id: String, from device: String,
+                 openable: Bool = false) {
         if kind == "text" {
             let body = text.map(Self.preview) ?? "Not kept. Copy it within ten minutes."
-            post(title: "Text from \(device)", body: body, action: .copy(deviceID: deviceID, id: id))
+            post(title: openable ? "Link from \(device)" : "Text from \(device)", body: body,
+                 action: openable ? .open(deviceID: deviceID, id: id) : .copy(deviceID: deviceID, id: id))
         } else {
             let name = fileName ?? "A file"
             post(title: "File from \(device)", body: name + ", in your Catflap inbox", action: path.map(Action.reveal))
@@ -121,6 +150,8 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
     /// action identifier of what was pressed.
     func respond(userInfo: [String: String], action button: String) {
         guard let stored = Action(userInfo: userInfo) else { return }
+        // A link's notification also has Copy.
+        if case .open(let deviceID, let id) = stored, button == "copy" { perform?(.copy(deviceID: deviceID, id: id)); return }
         // A click on the notification itself does what its button does.
         if button == stored.key || button == UNNotificationDefaultActionIdentifier { perform?(stored) }
     }

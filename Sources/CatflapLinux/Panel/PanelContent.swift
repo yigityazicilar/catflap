@@ -60,6 +60,13 @@ public enum PanelText {
         return text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : .text(text)
     }
 
+    /// The field's text when it is exactly one http(s) link and nothing else would be sent:
+    /// "Open on <device>" sends it to be opened there.
+    public static func openThereURL(text: String, selected: PanelRow?, attachments: [String], device: PanelDevice?) -> URL? {
+        guard selected == nil, attachments.isEmpty, device != nil else { return nil }
+        return LinkNormalizer.normalize(text.trimmingCharacters(in: .whitespacesAndNewlines))
+    }
+
     /// Typing filters the list; it never selects a row.
     public static func filter(_ rows: [PanelRow], by text: String) -> [PanelRow] {
         let query = text.trimmingCharacters(in: .whitespacesAndNewlines)

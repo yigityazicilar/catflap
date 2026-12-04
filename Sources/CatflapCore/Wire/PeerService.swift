@@ -21,6 +21,26 @@ public actor PeerService {
     private var activeAllowlist: Set<String>?
     private var gateBusy = false
     private var gateWaiters: [CheckedContinuation<Void, Never>] = []
+    // Gate ownership orders persistence, but unpair fences synchronously outside the gate.
+    // A pairing admitted before that fence must never reopen effect admission afterwards.
+    private var unpairEpochs: [String: UUID] = [:]
+    private var unpairsInFlight: [String: Int] = [:]
+    // Internal fixture seams: actor scheduling and transport only, never consent decisions.
+    enum PairingProofPoint: Sendable { case beforeSave, afterConsent }
+    private var pairingProofHook: (@Sendable (PairingProofPoint) async -> Void)?
+    func setPairingProofHookForTesting(_ hook: (@Sendable (PairingProofPoint) async -> Void)?) {
+        pairingProofHook = hook
+    }
+    private var beforeUnpairForTesting: (@Sendable () async -> Void)?
+    private var afterUnpairForTesting: (@Sendable () async -> Void)?
+    private var rebuildForTesting: (@Sendable ([String]) async throws -> Void)?
+    func setUnpairHooksForTesting(before: (@Sendable () async -> Void)? = nil,
+                                  after: (@Sendable () async -> Void)? = nil) {
+        beforeUnpairForTesting = before; afterUnpairForTesting = after
+    }
+    func setRebuildForTesting(_ hook: (@Sendable ([String]) async throws -> Void)?) { rebuildForTesting = hook }
+    private var dialForTesting: (@Sendable (DeviceRecord) async throws -> PeerSession)?
+    func setDialForTesting(_ hook: (@Sendable (DeviceRecord) async throws -> PeerSession)?) { dialForTesting = hook }
 
     public init(runtime: AgentRuntime, build: String = AgentStatus.currentBuild) {
         self.runtime = runtime; self.build = build
@@ -94,12 +114,18 @@ public actor PeerService {
     /// Dials a paired device and authenticates. The caller closes the session, or passes it
     /// back with `release`. Throws `PeerError` with the message a person reads.
     public func open(deviceID: String, timeout: Duration = .seconds(30)) async throws -> PeerSession {
-        guard let device = try await runtime.store.devices().first(where: { $0.id == deviceID }) else {
+        // An unpair of this device that starts while it is read or dialed changes its epoch.
+        let unpairEpoch = unpairEpochs[deviceID]
+        guard unpairsInFlight[deviceID] == nil,
+              let device = try await runtime.store.devices().first(where: { $0.id == deviceID }) else {
             throw PeerError.refused(device: deviceID)
         }
         let identity = await runtime.identityServer.identity
         let session: PeerSession
-        do { session = try await PeerOpen.dial(device, identity: identity, build: build, version: version, timeout: timeout) }
+        do {
+            if let dialForTesting { session = try await dialForTesting(device) }
+            else { session = try await PeerOpen.dial(device, identity: identity, build: build, version: version, timeout: timeout) }
+        }
         catch let error as PeerError {
             switch error {
             case .updateNeeded: await setPeerState(device.id, "update_peer")
@@ -111,6 +137,13 @@ public actor PeerService {
             default: break
             }
             throw error
+        }
+        // The unpair's sweep of dialed sessions may already have run: do not hand a session to
+        // a device the person is removing. Registered from here on, a later unpair ends it.
+        guard unpairEpochs[device.id] == unpairEpoch, unpairsInFlight[device.id] == nil else {
+            // `tc_close` has no deadline: the session goes off the caller's path.
+            Task.detached { await session.close() }
+            throw PeerError.refused(device: device.name)
         }
         sessions[session.id] = (device.id, session, session.connection)
         await noteContact(device.id)
@@ -144,7 +177,7 @@ public actor PeerService {
         let unreachable = PeerError.unreachable(device: device.name, lastSeenBuild: device.build)
         let identity = await runtime.identityServer.identity
         let client: TailcatClient
-        do { client = try TailcatClient(address: device.address, key: identity.clientKeys) } catch { throw unreachable }
+        do { client = try TailcatClient(address: device.address, key: identity.clientKeys, relay: identity.selfHostedRelay) } catch { throw unreachable }
         let result: TailcatPing
         do { result = try await client.ping(timeout: timeout) }
         catch {
@@ -233,7 +266,8 @@ public actor PeerService {
     private func rebuildLocked() async throws {
         let keys = try await allowlist()
         activeAllowlist = nil
-        try await runtime.identityServer.rebuild(allowedClients: keys)
+        if let rebuildForTesting { try await rebuildForTesting(keys) }
+        else { try await runtime.identityServer.rebuild(allowedClients: keys) }
         activeAllowlist = Set(keys)
     }
 
@@ -256,13 +290,26 @@ public actor PeerService {
 
     /// Stores the paired device. Its key is already on the allowlist.
     public func commitPairing(_ device: DeviceRecord) async throws {
+        let consentEpoch = unpairEpochs[device.id]
         await acquireGate(); defer { releaseGate() }
         var record = device
         if let existing = try await runtime.store.devices().first(where: { $0.id == device.id }) {
             // saveDevice replaces the whole row; keep when this device was last sent to.
             record.lastSentAt = existing.lastSentAt
+            if existing.clientPublicKey != device.clientPublicKey {
+                // Another key under this id is another peer. As for an unpair, fence and drain
+                // the old one's Follow work before saveDevice clears its consent; the epoch check
+                // below then decides whether the new one may start fresh.
+                let follow = runtime.fenceConsent(deviceID: device.id)
+                await follow?.drainDevice(device.id)
+            }
         }
+        if let pairingProofHook { await pairingProofHook(.beforeSave) }
         try await runtime.store.saveDevice(record)
+        if unpairEpochs[record.id] == consentEpoch, unpairsInFlight[record.id] == nil {
+            runtime.pairedConsent(deviceID: record.id)
+        }
+        if let pairingProofHook { await pairingProofHook(.afterConsent) }
         // Stored here; until the other device shows it admits this one, the pairing may have
         // finished on this side only.
         try await runtime.store.execute("""
@@ -287,22 +334,47 @@ public actor PeerService {
         try? await rebuildLocked()
     }
 
+    private func beginUnpair(_ deviceID: String) -> FollowService? {
+        unpairEpochs[deviceID] = UUID()
+        unpairsInFlight[deviceID, default: 0] += 1
+        return runtime.fenceConsent(deviceID: deviceID)
+    }
+    private func finishUnpair(_ deviceID: String) {
+        let remaining = (unpairsInFlight[deviceID] ?? 1) - 1
+        unpairsInFlight[deviceID] = remaining == 0 ? nil : remaining
+    }
     /// Deletes the device's key and secret, closes the server, which ends every open
     /// connection, and starts a new one with the remaining keys. With none left, no server
     /// starts. Returns whether a server runs afterwards.
     @discardableResult
     public func unpair(deviceID: String) async throws -> Bool {
+        let follow = beginUnpair(deviceID)
+        defer { finishUnpair(deviceID) }
+        return try await unpairFenced(deviceID: deviceID, follow: follow, removed: {})
+    }
+    func unpair(deviceID: String, progress: UnpairProgress) async throws -> Bool {
+        let follow = beginUnpair(deviceID)
+        defer { finishUnpair(deviceID) }
+        return try await unpairFenced(deviceID: deviceID, follow: follow, removed: { progress.recordRemoval() })
+    }
+    private func unpairFenced(deviceID: String, follow: FollowService?, removed: @Sendable () -> Void) async throws -> Bool {
+        if let beforeUnpairForTesting { await beforeUnpairForTesting() }
         await acquireGate(); defer { releaseGate() }
         guard let device = try await runtime.store.devices().first(where: { $0.id == deviceID }) else {
             throw AgentError.invalidRequest
         }
+        // Drain only this device. Failure leaves its effect admission fenced until a
+        // successful new pairing; persisted deletion itself is atomic and retryable.
+        await follow?.drainDevice(device.id)
         try await runtime.store.removeDevice(id: device.id)
+        removed()
         // Sessions this device dialed to the removed one are ended here; inbound ones end
         // with the server below.
         for (key, entry) in sessions where entry.deviceID == device.id && entry.session?.client != nil {
             await entry.session?.close(); sessions[key] = nil
         }
         try await rebuildLocked()
+        if let afterUnpairForTesting { await afterUnpairForTesting() }
         return await runtime.identityServer.isRunning
     }
 }

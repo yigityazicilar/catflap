@@ -18,11 +18,18 @@ public struct IdentitySecurityError: Error, LocalizedError, Sendable {
     }
 }
 
+public enum RelaySelectionError: String, Error, Sendable {
+    case invalidHostname = "Use a DNS hostname, without a URL scheme, port or path."
+    case alreadyPaired = "This device has paired devices. Use migrate-relay to move them to another relay."
+}
+
 public struct DeviceIdentity: Sendable, CustomStringConvertible, CustomReflectable {
     public let id: String
     public let serverKeys: TailcatKeys
     public let clientKeys: TailcatKeys
+    fileprivate(set) var pairingNode: ManagedPairingNode? = nil
     public fileprivate(set) var region: TailcatRegion?
+    public fileprivate(set) var selfHostedRelay: SelfHostedRelay? = nil
     public var description: String { "DeviceIdentity(<redacted>)" }
     public var customMirror: Mirror { Mirror(self, children: [], displayStyle: .struct) }
 }
@@ -39,28 +46,38 @@ public struct IdentityStore: Sendable {
         _ = Self.nonInteractiveStatus
         #endif
     }
-    private struct Metadata: Codable { var id: String; var region: TailcatRegion? }
+    private struct Metadata: Codable { var id: String; var region: TailcatRegion?; var relayHostname: String? }
     private struct Keys: Codable {
         var serverPrivate: String; var serverPublic: String; var serverPSK: String
         var clientPrivate: String; var clientPublic: String; var clientPSK: String
+        var pairingNode: ManagedPairingNode?
         init(_ identity: DeviceIdentity) {
+            pairingNode = identity.pairingNode
             serverPrivate = identity.serverKeys.privateKey; serverPublic = identity.serverKeys.publicKey
             serverPSK = identity.serverKeys.presharedKey; clientPrivate = identity.clientKeys.privateKey
             clientPublic = identity.clientKeys.publicKey; clientPSK = identity.clientKeys.presharedKey
         }
-        func identity(_ metadata: Metadata) -> DeviceIdentity {
-            .init(id: metadata.id,
+        func identity(_ metadata: Metadata) throws -> DeviceIdentity {
+            var relay: SelfHostedRelay?
+            if let host = metadata.relayHostname {
+                guard let validated = SelfHostedRelay(hostname: host) else { throw AgentError.identity }
+                relay = validated
+            }
+            if let node = pairingNode {
+                guard relay != nil, node.isValid, ![clientPublic, serverPublic].contains(node.publicKey),
+                      ![clientPrivate, serverPrivate].contains(node.privateKey) else { throw AgentError.identity }
+            }
+            return .init(id: metadata.id,
                   serverKeys: .init(privateKey: serverPrivate, publicKey: serverPublic, presharedKey: serverPSK),
-                  clientKeys: .init(privateKey: clientPrivate, publicKey: clientPublic, presharedKey: clientPSK), region: metadata.region)
+                  clientKeys: .init(privateKey: clientPrivate, publicKey: clientPublic, presharedKey: clientPSK), pairingNode: pairingNode, region: metadata.region, selfHostedRelay: relay)
         }
     }
     public func loadOrCreate() throws -> DeviceIdentity {
         do {
             if FileManager.default.fileExists(atPath: paths.identity.path) {
-                try AgentPaths.secureFile(paths.identity)
-                let metadata = try JSONDecoder().decode(Metadata.self, from: Data(contentsOf: paths.identity))
-                return try JSONDecoder().decode(Keys.self, from: readKeys()).identity(metadata)
+                return try existingIdentity()
             }
+            guard try !hasStoredKeys() else { throw AgentError.identity }
             let identity = DeviceIdentity(id: UUID().uuidString, serverKeys: try .generate(), clientKeys: try .generate(), region: nil)
             try writeKeys(JSONEncoder().encode(Keys(identity)))
             try save(identity)
@@ -69,8 +86,69 @@ public struct IdentityStore: Sendable {
         catch { throw AgentError.identity }
     }
     public func save(_ identity: DeviceIdentity) throws {
-        try AgentPaths.writePrivate(JSONEncoder().encode(Metadata(id: identity.id, region: identity.region)), to: paths.identity)
+        try AgentPaths.writePrivate(JSONEncoder().encode(Metadata(id: identity.id, region: identity.region,
+                                                                relayHostname: identity.selfHostedRelay?.hostname)), to: paths.identity)
     }
+    /// Offline configuration only: the process lock excludes the agent and simultaneous writers.
+    public func relayPublicKeys(enrollPairing: Bool = false) throws -> [String: String] {
+        let lock = try AgentLock(paths: paths, settle: AgentLock.offlineSettle)
+        defer { withExtendedLifetime(lock) {} }
+        var identity = try existingIdentity()
+        let server = identity.serverKeys.publicKey, client = identity.clientKeys.publicKey
+        guard ManagedPairingNode.isPublicKey(server), ManagedPairingNode.isPublicKey(client),
+              server != client else { throw AgentError.identity }
+        if enrollPairing && identity.pairingNode == nil {
+            guard identity.selfHostedRelay != nil else { throw PairingError.relayRequired }
+            let generated = try TailcatKeys.generate()
+            let node = ManagedPairingNode(privateKey: generated.privateKey, publicKey: generated.publicKey)
+            guard node.isValid, ![server, client].contains(node.publicKey) else { throw AgentError.identity }
+            identity.pairingNode = node
+            try writeKeys(JSONEncoder().encode(Keys(identity)))
+        }
+        var keys = ["server": server, "client": client]
+        keys["pairing"] = identity.pairingNode?.publicKey
+        return keys
+    }
+
+    /// Offline configuration only: the process lock excludes the agent and simultaneous writers.
+    /// Allowed while no device is paired: before the first pairing, and again after the last
+    /// device was removed, when no one holds this device's address any more. Its address then
+    /// moves to the new relay, as a migration would move it; identity and keys stay.
+    public func selectRelay(hostname: String) async throws {
+        guard let relay = SelfHostedRelay(hostname: hostname) else { throw RelaySelectionError.invalidHostname }
+        let lock = try AgentLock(paths: paths, settle: AgentLock.offlineSettle)
+        defer { withExtendedLifetime(lock) {} }
+        let store = try Store(paths: paths)
+        guard try await store.devices().isEmpty else { throw RelaySelectionError.alreadyPaired }
+        var identity = try loadOrCreate()
+        if identity.region != nil {
+            try saveMigratedRelay(relay, for: identity)
+            return
+        }
+        identity.selfHostedRelay = relay
+        try save(identity)
+    }
+    /// Migration may never mint a replacement identity if the metadata or key backend is missing.
+    func existingIdentity() throws -> DeviceIdentity {
+        guard FileManager.default.fileExists(atPath: paths.identity.path), try hasStoredKeys() else {
+            throw AgentError.identity
+        }
+        do {
+            try AgentPaths.secureFile(paths.identity)
+            let metadata = try JSONDecoder().decode(Metadata.self, from: Data(contentsOf: paths.identity))
+            return try JSONDecoder().decode(Keys.self, from: readKeys()).identity(metadata)
+        } catch let failure as IdentitySecurityError { throw failure }
+        catch { throw AgentError.identity }
+    }
+
+    /// Caller holds AgentLock and has verified that this is an existing pair store.
+    func saveMigratedRelay(_ relay: SelfHostedRelay, for current: DeviceIdentity) throws {
+        var identity = current
+        identity.selfHostedRelay = relay
+        identity.region = relay.region
+        try save(identity) // One atomic metadata replacement. Never rewrites the key backend.
+    }
+
     public func erase() throws {
         #if os(macOS)
         let query = try keyQuery()
@@ -178,11 +256,12 @@ public actor IdentityServer {
         defer { releaseTransition() }
         await stopCurrent()
         guard !allowedClients.isEmpty else { return }
-        let candidate = try TailcatServer(config: .init(keys: identity.serverKeys, allowedClients: allowedClients, region: identity.region))
+        let candidate = try TailcatServer(config: .init(keys: identity.serverKeys, allowedClients: allowedClients,
+                                                        region: identity.selfHostedRelay?.region ?? identity.region))
         do {
             let listening = try await candidate.listen(port: port, timeout: .seconds(30))
             let info = try await candidate.info(timeout: .seconds(10))
-            guard let region = info.region else { throw AgentError.identity }
+            guard let region = info.region, identity.selfHostedRelay?.admits(address: info.address) != false else { throw AgentError.identity }
             identity.region = region
             // Commit the pin before exposing the server to pairing or transfer code.
             try persistence.save(identity)

@@ -404,6 +404,9 @@ struct X11Status: Decodable {
 ///   x11-helper focus WINDOW LOG READY    selects FocusChangeMask on WINDOW (another client's),
 ///                                        touches READY, and writes each FocusIn/FocusOut to
 ///                                        LOG with its mode and detail
+///   x11-helper convert TARGET TIME       asks CLIPBOARD's owner for TARGET at TIME (0 is
+///                                        CurrentTime); prints `none`, or the reply's type,
+///                                        format and values (atom names for ATOM)
 enum X11Helper {
     static let source = #"""
     #include <X11/Xlib.h>
@@ -506,6 +509,32 @@ enum X11Helper {
         }
     }
 
+    static int convert(Display *d, const char *name, const char *when) {
+        Window w = XCreateSimpleWindow(d, DefaultRootWindow(d), 0, 0, 1, 1, 0, 0, 0);
+        Atom clipboard = XInternAtom(d, "CLIPBOARD", False), target = XInternAtom(d, name, False);
+        Atom property = XInternAtom(d, "CATFLAP_CONVERT", False);
+        XConvertSelection(d, clipboard, target, property, w, (Time)strtoul(when, NULL, 10));
+        XFlush(d);
+        for (;;) {
+            XEvent e;
+            XNextEvent(d, &e);
+            if (e.type != SelectionNotify) continue;
+            if (e.xselection.property == None) { printf("none\n"); return 0; }
+            Atom type; int format; unsigned long count, after; unsigned char *data = NULL;
+            if (XGetWindowProperty(d, w, property, 0, 65536, True, AnyPropertyType, &type, &format, &count, &after, &data) != Success) return 3;
+            char *type_name = type ? XGetAtomName(d, type) : NULL;
+            printf("%s %d", type_name ? type_name : "?", format);
+            if (format == 8) printf(" %.*s", (int)count, (const char *)data);
+            else if (format == 32) for (unsigned long i = 0; i < count; i++) {
+                unsigned long value = ((unsigned long *)data)[i];
+                char *atom = type == XA_ATOM && value ? XGetAtomName(d, value) : NULL;
+                if (atom) { printf(" %s", atom); XFree(atom); } else printf(" %lu", value);
+            }
+            printf("\n");
+            return 0;
+        }
+    }
+
     int main(int argc, char **argv) {
         Display *d = XOpenDisplay(NULL);
         if (!d || argc < 2) return 2;
@@ -513,6 +542,7 @@ enum X11Helper {
         if (!strcmp(argv[1], "owner") && argc >= 4) return owner(d, argv[2], argv[3], argv + 4, argc - 4);
         if (!strcmp(argv[1], "grab") && argc == 3) return grab(d, argv[2]);
         if (!strcmp(argv[1], "focus") && argc == 5) return focus(d, argv[2], argv[3], argv[4]);
+        if (!strcmp(argv[1], "convert") && argc == 4) return convert(d, argv[2], argv[3]);
         return 2;
     }
     """#

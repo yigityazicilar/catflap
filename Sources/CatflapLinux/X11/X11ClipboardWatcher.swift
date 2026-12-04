@@ -283,9 +283,9 @@ final class X11ClipboardWatcher: @unchecked Sendable {
             do {
                 // Every change reaches the gate, an empty clipboard too: it ends a pending
                 // Keep, and the marker is checked before the reader is called.
-                _ = try await history.ingest(offeredTypes: types, kind: representation?.kind ?? .text) { [self] in
+                _ = try await history.ingestOffer(offeredTypes: types, kind: representation?.kind ?? .text) { [self] in
                     guard let representation else { throw ClipboardFailure.invalid }
-                    return try await read(representation, change: change)
+                    return try await read(representation, change: change, types: types)
                 }
             } catch {
                 // An owner that refused, stalled or changed records nothing. Neither content
@@ -299,7 +299,7 @@ final class X11ClipboardWatcher: @unchecked Sendable {
     private struct Representation: Sendable {
         let target: String
         let kind: ClipboardKind
-        var limit: Int { kind == .image ? ClipboardHistory.imageLimit : ClipboardHistory.textLimit }
+        var limit: Int { target == ClipboardOrigin.linuxType ? 4096 : kind == .image ? ClipboardHistory.imageLimit : ClipboardHistory.textLimit }
     }
 
     /// The same order as the Wayland watcher's: file references stay references, not reads of
@@ -312,11 +312,18 @@ final class X11ClipboardWatcher: @unchecked Sendable {
         return nil
     }
 
-    private func read(_ representation: Representation, change: Change) async throws -> ClipboardContent {
+    private func read(_ representation: Representation, change: Change, types: [String]) async throws -> CapturedClipboardOffer {
         try await withCheckedThrowingContinuation { continuation in
             Thread.detachNewThread { [self] in
                 // The worker waits for ingest while this runs, so the connection is this
                 // thread's until it returns.
+                var origin: ClipboardOrigin?
+                if types.contains(ClipboardOrigin.linuxType) {
+                    guard let marker = receive(Representation(target: ClipboardOrigin.linuxType, kind: .text), change: change) else {
+                        continuation.resume(throwing: ClipboardFailure.invalid); return
+                    }
+                    if marker.count <= 4096 { origin = try? JSONDecoder().decode(ClipboardOrigin.self, from: marker) }
+                }
                 guard let bytes = receive(representation, change: change) else {
                     continuation.resume(throwing: ClipboardFailure.invalid)
                     return
@@ -339,7 +346,7 @@ final class X11ClipboardWatcher: @unchecked Sendable {
                     }
                     data = Data(entries.joined(separator: "\n").utf8)
                 }
-                continuation.resume(returning: ClipboardContent(kind: kind, data: data, mime: representation.target))
+                continuation.resume(returning: CapturedClipboardOffer(content: ClipboardContent(kind: kind, data: data, mime: representation.target), origin: origin))
             }
         }
     }
@@ -374,7 +381,7 @@ final class X11ClipboardWatcher: @unchecked Sendable {
                 break
             }
         }
-        return newer == nil ? body : nil
+        return newer == nil && XGetSelectionOwner(display, atom("CLIPBOARD")) == change.owner ? body : nil
     }
 
     /// Reads and deletes the property an answer was written to.

@@ -9,6 +9,15 @@ protocol SettingsWindowActions: AnyObject {
     func settingsChooseInbox()
     func settingsRemove(deviceID: String, name: String)
     func settingsPair()
+    func settingsShowSetup()
+    /// A Follow choice: `follow.set`, `follow.permission` or `links.policy` with its arguments.
+    func settingsFollow(_ command: String, _ arguments: [String: String])
+}
+
+/// One paired device's Follow choices, as the agent last reported them.
+struct FollowChoices: Equatable {
+    var permission: FollowPermission
+    var openPolicy: LinkOpenPolicy
 }
 
 /// Catflap's settings, in a small window of its own: the two shortcuts, the hover band, what
@@ -29,6 +38,10 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
     private let sendShortcutNote = NSTextField(wrappingLabelWithString: "")
     private let inboxPath = NSTextField(labelWithString: "")
     private let devices = NSStackView()
+    /// Follow: where this Mac's copies go, and per device whether its copies may replace this
+    /// Mac's clipboard and whether its links open without asking.
+    private let followRows = NSStackView()
+    private var shownFollow: [String] = []
     private let message = NSTextField(wrappingLabelWithString: "")
     private var shownDevices: [String] = []
 
@@ -112,11 +125,20 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         devices.setAccessibilityElement(true)
         devices.setAccessibilityRole(.list)
         devices.setAccessibilityLabel("Paired devices")
-        let pair = NSButton(title: "Pair a Device\u{2026}", target: self, action: #selector(pairPressed))
+        let pairButton = NSButton(title: "Pair a Device\u{2026}", target: self, action: #selector(pairPressed))
+        let welcome = NSButton(title: "Show Welcome\u{2026}", target: self, action: #selector(welcomePressed))
+        welcome.setAccessibilityLabel("Show the first-run setup again")
+        let pair = NSStackView(views: [pairButton, welcome])
+        pair.spacing = 8
         message.textColor = .systemOrange
         message.preferredMaxLayoutWidth = 420
 
-        let stack = NSStackView(views: [grid, NSBox.separator(), devicesTitle, devices, pair, message])
+        let followTitle = NSTextField(labelWithString: "Clipboard follow and links")
+        followTitle.font = .boldSystemFont(ofSize: NSFont.systemFontSize)
+        followRows.orientation = .vertical
+        followRows.alignment = .leading
+        followRows.spacing = 6
+        let stack = NSStackView(views: [grid, NSBox.separator(), devicesTitle, devices, pair, NSBox.separator(), followTitle, followRows, message])
         stack.orientation = .vertical
         stack.alignment = .leading
         stack.spacing = 12
@@ -202,6 +224,72 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         }
     }
 
+    /// Follow's choices as the agent reports them. `settings` holds each device's permission and
+    /// link policy; a device missing from it could not be read and shows no choice.
+    func renderFollow(target: String?, devices list: [DeviceSummary], settings: [String: FollowChoices]) {
+        let shape = [target ?? ""] + list.map { device in
+            let row = settings[device.id]
+            return [device.id, device.name, row?.permission.rawValue ?? "?", row?.openPolicy.rawValue ?? "?"].joined(separator: "\u{0}")
+        }
+        guard shape != shownFollow else { return }
+        shownFollow = shape
+        for view in followRows.arrangedSubviews { view.removeFromSuperview() }
+        guard !list.isEmpty else {
+            let none = NSTextField(labelWithString: "Pair a device to follow copies or open links.")
+            none.textColor = .secondaryLabelColor
+            followRows.addArrangedSubview(none)
+            return
+        }
+        let to = popup(order: ["Off"] + list.map(\.name), values: [""] + list.map(\.id), selected: target ?? "",
+                       identifier: "follow.set", label: "Follow my copies to")
+        followRows.addArrangedSubview(row("Follow my copies to", to))
+        for device in list {
+            guard let current = settings[device.id] else { continue }
+            let permission = popup(order: ["Ask first", "Allow", "Block"], values: ["unset", "allowed", "refused"],
+                                   selected: current.permission.rawValue,
+                                   identifier: "follow.permission\u{0}" + device.id, label: "Clipboard from \(device.name)")
+            followRows.addArrangedSubview(row("Clipboard from \(device.name)", permission))
+            let links = popup(order: ["Ask first", "Open without asking"], values: ["ask", "always"],
+                              selected: current.openPolicy.rawValue,
+                              identifier: "links.policy\u{0}" + device.id, label: "Links from \(device.name)")
+            followRows.addArrangedSubview(row("Links from \(device.name)", links))
+        }
+    }
+
+    private func row(_ title: String, _ control: NSView) -> NSView {
+        let caption = NSTextField(labelWithString: title)
+        caption.widthAnchor.constraint(equalToConstant: 180).isActive = true
+        let row = NSStackView(views: [caption, control])
+        row.spacing = 8
+        return row
+    }
+
+    private func popup(order titles: [String], values: [String], selected: String,
+                       identifier: String, label: String) -> NSPopUpButton {
+        let button = NSPopUpButton(frame: .zero, pullsDown: false)
+        for (title, value) in zip(titles, values) {
+            button.addItem(withTitle: title)
+            button.lastItem?.representedObject = value
+        }
+        if let index = values.firstIndex(of: selected) { button.selectItem(at: index) }
+        button.identifier = NSUserInterfaceItemIdentifier(identifier)
+        button.setAccessibilityLabel(label)
+        button.target = self
+        button.action = #selector(followChosen(_:))
+        return button
+    }
+
+    @objc private func followChosen(_ sender: NSPopUpButton) {
+        guard let identifier = sender.identifier?.rawValue, let value = sender.selectedItem?.representedObject as? String else { return }
+        let parts = identifier.split(separator: "\u{0}", maxSplits: 1).map(String.init)
+        switch parts.first {
+        case "follow.set": actions?.settingsFollow("follow.set", value.isEmpty ? ["off": "true"] : ["device_id": value])
+        case "follow.permission" where parts.count == 2: actions?.settingsFollow("follow.permission", ["device_id": parts[1], "permission": value])
+        case "links.policy" where parts.count == 2: actions?.settingsFollow("links.policy", ["device_id": parts[1], "policy": value])
+        default: break
+        }
+    }
+
     @objc private func switched(_ sender: NSSwitch) {
         let value = sender.state == .on ? "on" : "off"
         let key: MacSettings.Key
@@ -216,6 +304,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
 
     @objc private func chooseInbox() { actions?.settingsChooseInbox() }
     @objc private func pairPressed() { actions?.settingsPair() }
+    @objc private func welcomePressed() { actions?.settingsShowSetup() }
 
     @objc private func removePressed(_ sender: NSButton) {
         guard let id = sender.identifier?.rawValue else { return }

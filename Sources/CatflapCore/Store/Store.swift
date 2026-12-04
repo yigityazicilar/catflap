@@ -28,7 +28,7 @@ public actor Store {
             sqlite3_busy_timeout(connection, 5000)
             try Self.execute(connection, "PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL;")
             let version = try Self.version(connection)
-            guard version <= 2 else { throw AgentError.storage }
+            guard (0...4).contains(version) else { throw AgentError.storage }
             if version == 0 {
                 try Self.execute(connection, """
                 BEGIN IMMEDIATE;
@@ -57,6 +57,10 @@ public actor Store {
             // v2 only adds: columns to `history`, and the waiting queue, part files, peer state
             // and forgotten ids. `devices`, `clipboard` and `settings` keep their v1 layout.
             if version <= 1 { try Self.execute(connection, Self.migrationToV2) }
+            if version <= 2 { try Self.execute(connection, Self.migrationToV3) }
+            if version <= 3 { try Self.execute(connection, Self.migrationToV4) }
+            // A forged current-version marker must not admit an incomplete schema.
+            try Self.execute(connection, "SELECT key,value FROM settings LIMIT 0; SELECT id FROM devices LIMIT 0; SELECT clip_id FROM clipboard_origins LIMIT 0;")
         } catch {
             sqlite3_close(connection)
             throw AgentError.storage
@@ -129,6 +133,26 @@ public actor Store {
     PRAGMA user_version=2;
     COMMIT;
     """
+    // Permissions and policies keep their settings keys. Origin metadata belongs to the
+    // schema, not to whichever clipboard history method happens to run first.
+    static let migrationToV3 = """
+    BEGIN IMMEDIATE;
+    CREATE TABLE IF NOT EXISTS clipboard_origins (
+        clip_id TEXT PRIMARY KEY REFERENCES clipboard(id) ON DELETE CASCADE,
+        device_id TEXT NOT NULL
+    );
+    PRAGMA user_version=3;
+    COMMIT;
+    """
+    // CP-2: one durable, atomic reset, before any service can admit effects.
+    // Refusals, history, clipboard content and unrelated settings are untouched.
+    static let migrationToV4 = """
+    BEGIN IMMEDIATE;
+    UPDATE settings SET value='unset' WHERE key GLOB 'clipboard.follow_permission.*' AND CAST(value AS TEXT)='allowed';
+    UPDATE settings SET value='ask' WHERE key GLOB 'links.open_policy.*' AND CAST(value AS TEXT)='always';
+    PRAGMA user_version=4;
+    COMMIT;
+    """
     private static func execute(_ db: OpaquePointer, _ sql: String) throws {
         guard sqlite3_exec(db, sql, nil, nil, nil) == SQLITE_OK else { throw AgentError.storage }
     }
@@ -187,15 +211,38 @@ public actor Store {
         let s = try statement(sql, values); defer { sqlite3_finalize(s) }
         guard sqlite3_step(s) == SQLITE_DONE else { throw AgentError.storage }
     }
+    /// Saving a device under a known id with another client key replaces that peer: the Follow
+    /// permission, Open policy and Follow target given to the old key go, in the same transaction.
     public func saveDevice(_ device: DeviceRecord) throws {
-        try update("""
-        INSERT INTO devices VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET
-        name=excluded.name, client_public_key=excluded.client_public_key, address=excluded.address,
-        pair_secret=excluded.pair_secret, build=excluded.build, paired_at=excluded.paired_at, last_sent_at=excluded.last_sent_at
-        """, [device.id, device.name, device.clientPublicKey, device.address, device.pairSecret.base64EncodedString(),
-              device.build, String(device.pairedAt.timeIntervalSince1970), device.lastSentAt.map { String($0.timeIntervalSince1970) }])
+        let values: [SQLValue] = [.text(device.id), .text(device.name), .text(device.clientPublicKey), .text(device.address),
+                                  .text(device.pairSecret.base64EncodedString()), .text(device.build),
+                                  .text(String(device.pairedAt.timeIntervalSince1970)),
+                                  device.lastSentAt.map { .text(String($0.timeIntervalSince1970)) } ?? .null]
+        let id = device.id, clientKey = device.clientPublicKey
+        try transaction { sql in
+            let previous = try sql.query("SELECT client_public_key FROM devices WHERE id=?", bindings: [.text(id)])
+            if let key = previous.first?["client_public_key"], key != .text(clientKey) {
+                try Self.clearConsent(sql, id: id)
+            }
+            try sql.execute("""
+            INSERT INTO devices VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET
+            name=excluded.name, client_public_key=excluded.client_public_key, address=excluded.address,
+            pair_secret=excluded.pair_secret, build=excluded.build, paired_at=excluded.paired_at, last_sent_at=excluded.last_sent_at
+            """, bindings: values)
+        }
     }
-    public func removeDevice(id: String) throws { try update("DELETE FROM devices WHERE id=?", [id]) }
+    private static func clearConsent(_ sql: SQLTransaction, id: String) throws {
+        try sql.execute("DELETE FROM settings WHERE key IN (?,?)", bindings: [
+            .text("clipboard.follow_permission." + id), .text("links.open_policy." + id)])
+        try sql.execute("DELETE FROM settings WHERE key='clipboard.follow_to' AND CAST(value AS TEXT)=?", bindings: [.text(id)])
+    }
+    /// Storage-only removal. Runtime callers use PeerService.unpair to fence/drain effects first.
+    public func removeDevice(id: String) throws {
+        try transaction { sql in
+            try Self.clearConsent(sql, id: id)
+            try sql.execute("DELETE FROM devices WHERE id=?", bindings: [.text(id)])
+        }
+    }
     public func recordSend(to id: String, at date: Date = Date()) throws {
         try update("UPDATE devices SET last_sent_at=? WHERE id=?", [String(date.timeIntervalSince1970), id])
     }

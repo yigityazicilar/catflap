@@ -111,7 +111,8 @@ struct PanelFeed: Sendable {
         return PanelRow(id: record.deviceID + "/" + record.id, kind: record.direction == "sent" ? .sent : .received,
                         title: title, detail: names[record.deviceID] ?? "Removed device", timestamp: record.timestamp,
                         status: record.status, payloadName: title, canRetry: record.canRetry,
-                        canReveal: record.direction == "received" && record.path != nil && record.status == "ok")
+                        canReveal: record.direction == "received" && record.path != nil && record.status == "ok",
+                        canOpen: record.openable)
     }
 
     /// Up to two lines of a text, without trailing blank lines.

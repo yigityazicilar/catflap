@@ -29,20 +29,20 @@ enum ServiceMenu {
         [Desktop Entry]
         Type=Service
         Name=Send with Catflap
-        MimeType=all/allfiles;
+        MimeType=all/all;
         X-KDE-Submenu=Send with Catflap
         Icon=io.github.yigityazicilar.Catflap
         Actions=\(names.joined(separator: ";"));
 
         """
         for (index, device) in usable.enumerated() {
-            // %f: Dolphin runs the command once per selected file.
+            // %f: Dolphin runs once per selected path; positional send classifies folders.
             text += """
 
             [Desktop Action device\(index)]
             Name=\(DesktopEntry.name(device.name))
             Icon=computer
-            Exec=\(program) send --to \(device.id) --file %f
+            Exec=\(program) send --to \(device.id) %f
 
             """
         }
@@ -51,7 +51,7 @@ enum ServiceMenu {
         [Desktop Action choose]
         Name=Choose in Catflap…
         Icon=io.github.yigityazicilar.Catflap
-        Exec=\(program) ui invoke attach --file %f
+        Exec=\(program) ui invoke attach %F
 
         """
         return text

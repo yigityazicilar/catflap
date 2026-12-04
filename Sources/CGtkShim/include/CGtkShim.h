@@ -34,6 +34,7 @@ enum {
     CF_SHAPE_ITEMS = 8,       /* void (GListModel *, guint, guint, guint, data) */
     CF_SHAPE_FILE = 9,        /* void (GFileMonitor *, GFile *, GFile *, GFileMonitorEvent, data); text = basename */
     CF_SHAPE_STRING = 10,     /* void (instance, const char *, data) */
+    CF_SHAPE_BOOL = 11,       /* gboolean (instance, data) */
 };
 
 unsigned long cf_connect(void *instance, const char *signal, int shape, cf_handler fn, void *context, cf_release release);

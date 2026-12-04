@@ -55,10 +55,10 @@ public actor PresenceService {
         self.devices = devices; self.ping = ping; self.now = now
     }
 
-    public init(devices: @escaping Devices, clientKeys: TailcatKeys) {
+    public init(devices: @escaping Devices, clientKeys: TailcatKeys, relay: SelfHostedRelay?) {
         self.devices = devices; self.now = { Date() }
         self.ping = { device, timeout in
-            let client = try TailcatClient(address: device.address, key: clientKeys)
+            let client = try TailcatClient(address: device.address, key: clientKeys, relay: relay)
             do {
                 let result = try await client.ping(timeout: timeout)
                 await client.close()
@@ -67,8 +67,8 @@ public actor PresenceService {
         }
     }
 
-    public init(store: Store, clientKeys: TailcatKeys) {
-        self.init(devices: { try await store.devices() }, clientKeys: clientKeys)
+    public init(store: Store, clientKeys: TailcatKeys, relay: SelfHostedRelay?) {
+        self.init(devices: { try await store.devices() }, clientKeys: clientKeys, relay: relay)
     }
 
     public func install(on runtime: AgentRuntime) async {

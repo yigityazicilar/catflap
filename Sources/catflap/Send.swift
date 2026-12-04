@@ -29,6 +29,11 @@ struct Send: AsyncParsableCommand, AgentFeature {
 
     func run() async throws {
         let call = AgentCall(options: options)
+        // The existing control wire joins paths with newlines. Never silently
+        // reinterpret one selected filename as several paths. Text is not a path.
+        if (file + folder + paths).contains(where: { $0.contains(where: \.isNewline) }) {
+            try call.fail("File paths containing line separators are not supported.", code: 64)
+        }
         let given = try absolutePaths(paths, call: call)
         var files = file.map { URL(fileURLWithPath: $0).standardizedFileURL.path }
         var folders = folder.map { URL(fileURLWithPath: $0).standardizedFileURL.path }

@@ -154,7 +154,7 @@ private actor PingDouble {
             let info = try await server.info(timeout: .seconds(60))
             var device = peer; device.address = info.address
             let target = device
-            let service = PresenceService(devices: { [target] }, clientKeys: keys)
+            let service = PresenceService(devices: { [target] }, clientKeys: keys, relay: nil)
             _ = try await service.presence()
             await service.waitForChecks()
             let result = try await service.presence(refresh: false)

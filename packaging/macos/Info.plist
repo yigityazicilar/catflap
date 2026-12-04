@@ -6,6 +6,10 @@
 	<string>en</string>
 	<key>CFBundleExecutable</key>
 	<string>catflap</string>
+	<key>CFBundleIconFile</key>
+	<string>Catflap</string>
+	<key>CFBundleIconName</key>
+	<string>Catflap</string>
 	<key>CFBundleIdentifier</key>
 	<string>@IDENTIFIER@</string>
 	<key>CFBundleInfoDictionaryVersion</key>

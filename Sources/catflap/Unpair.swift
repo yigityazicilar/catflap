@@ -10,6 +10,9 @@ struct Unpair: ParsableCommand {
     @Argument(help: "Device id, or name when only one device has it.") var device: String
     func run() throws {
         let result = try PairClient(options).send("unpair", ["device": device], as: UnpairResult.self)
+        guard ["done", "restarting"].contains(result.state), !result.removed.isEmpty else {
+            throw ValidationError("Removal has not completed. Check devices before retrying.")
+        }
         if options.json {
             print(try ControlJSON.text(result))
         } else {

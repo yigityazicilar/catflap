@@ -58,7 +58,7 @@ private struct Tunnel {
 
     /// Dials from an allowlisted client and accepts on the server side.
     func connect() async throws -> (client: TailcatClient, dialed: TailcatConnection, accepted: TailcatConnection) {
-        let client = try TailcatClient(address: info.address, key: clientKeys)
+        let client = try TailcatClient(address: info.address, key: clientKeys, relay: nil)
         async let accepted = listener.accept(timeout: generous)
         let dialed = try await dialForSetup(client)
         return (client, dialed, try await accepted)
@@ -100,8 +100,8 @@ private func closeStatus(_ handle: tc_handle) -> Int32 {
 struct TailcatTests {
     @Test func testHooksActOnlyOnTheirOwnClientsPings() async throws {
         let tunnel = try await Tunnel.start()
-        let own = try TailcatClient(address: tunnel.info.address, key: tunnel.clientKeys)
-        let foreign = try TailcatClient(address: tunnel.info.address, key: tunnel.clientKeys)
+        let own = try TailcatClient(address: tunnel.info.address, key: tunnel.clientKeys, relay: nil)
+        let foreign = try TailcatClient(address: tunnel.info.address, key: tunnel.clientKeys, relay: nil)
         let actedOn = Shared<[tc_handle]>([])
         installHooks(TestHooks(beforeCCall: { report in
             guard isOwnPing(report, own) else { return }
@@ -120,7 +120,7 @@ struct TailcatTests {
 
     @Test func testDiscoPingReturnsLatencyAndPathWithoutEndpoint() async throws {
         let tunnel = try await Tunnel.start()
-        let client = try TailcatClient(address: tunnel.info.address, key: tunnel.clientKeys)
+        let client = try TailcatClient(address: tunnel.info.address, key: tunnel.clientKeys, relay: nil)
         do {
             let ping = try await client.ping(timeout: generous)
             #expect(ping.latency >= 0)
@@ -139,7 +139,7 @@ struct TailcatTests {
 
     @Test func testDiscoPingCancellationWaitsForReturnAndClosesToken() async throws {
         let tunnel = try await Tunnel.start()
-        let client = try TailcatClient(address: tunnel.info.address, key: tunnel.clientKeys)
+        let client = try TailcatClient(address: tunnel.info.address, key: tunnel.clientKeys, relay: nil)
         let entered = Shared(false)
         let release = DispatchSemaphore(value: 0)
         let events = Shared<[String]>([])
@@ -170,7 +170,7 @@ struct TailcatTests {
 
     @Test func testDiscoPingLateResultIsDiscarded() async throws {
         let tunnel = try await Tunnel.start()
-        let client = try TailcatClient(address: tunnel.info.address, key: tunnel.clientKeys)
+        let client = try TailcatClient(address: tunnel.info.address, key: tunnel.clientKeys, relay: nil)
         let returned = Shared(false)
         let release = DispatchSemaphore(value: 0)
         installHooks(TestHooks(afterCReturn: { report in
@@ -190,7 +190,7 @@ struct TailcatTests {
 
     @Test func testDiscoPingAbsentPeerEndsAtDeadlineEvent() async throws {
         let tunnel = try await Tunnel.start()
-        let client = try TailcatClient(address: tunnel.info.address, key: tunnel.clientKeys)
+        let client = try TailcatClient(address: tunnel.info.address, key: tunnel.clientKeys, relay: nil)
         await tunnel.server.close()
         let returned = Shared(false)
         installHooks(TestHooks(afterCReturn: { report in
@@ -205,7 +205,7 @@ struct TailcatTests {
 
     @Test func testThousandConcurrentDiscoPingCancelRacesLeaveNoTokens() async throws {
         let tunnel = try await Tunnel.start()
-        let client = try TailcatClient(address: tunnel.info.address, key: tunnel.clientKeys)
+        let client = try TailcatClient(address: tunnel.info.address, key: tunnel.clientKeys, relay: nil)
         let tokens = Shared<Set<tc_handle>>([])
         let entered = Shared(0)
         installHooks(TestHooks(beforeCCall: { report in
@@ -260,7 +260,7 @@ struct TailcatTests {
 
     @Test func testUnlistedClientKeyCannotDial() async throws {
         let tunnel = try await Tunnel.start()
-        let stranger = try TailcatClient(address: tunnel.info.address, key: TailcatKeys.generate())
+        let stranger = try TailcatClient(address: tunnel.info.address, key: TailcatKeys.generate(), relay: nil)
         let started = ContinuousClock.now
         let error = await #expect(throws: TailcatError.self) {
             _ = try await stranger.dial(port: port, timeout: .seconds(15))
@@ -354,7 +354,7 @@ struct TailcatTests {
 
         let task = Task { try await tunnel.listener.accept(timeout: generous) }
         acceptTask.update { $0 = task }
-        let client = try TailcatClient(address: tunnel.info.address, key: tunnel.clientKeys)
+        let client = try TailcatClient(address: tunnel.info.address, key: tunnel.clientKeys, relay: nil)
         let dialed = try await dialForSetup(client)
 
         let result = await task.result
@@ -380,7 +380,7 @@ struct TailcatTests {
 
     @Test func testThousandCancelRacesLeaveNoLiveHandles() async throws {
         let tunnel = try await Tunnel.start()
-        let client = try TailcatClient(address: tunnel.info.address, key: tunnel.clientKeys)
+        let client = try TailcatClient(address: tunnel.info.address, key: tunnel.clientKeys, relay: nil)
         let watched: Set<tc_handle> = [tunnel.listener.handle, client.handle]
         let issued = Shared<Set<tc_handle>>([])
         installHooks(TestHooks(afterCReturn: { report in
@@ -480,7 +480,7 @@ struct TailcatTests {
         #expect(second.info.region == region)
 
         // A client that kept the address from before the restart still connects.
-        let client = try TailcatClient(address: storedAddress, key: clientKeys)
+        let client = try TailcatClient(address: storedAddress, key: clientKeys, relay: nil)
         async let accepted = second.listener.accept(timeout: generous)
         let dialed = try await dialForSetup(client)
         try await dialed.write(Data("after restart".utf8), timeout: generous)
@@ -509,11 +509,11 @@ struct TailcatTests {
         let truncated = String(address.prefix(address.count / 2))
         let extended = address + "x"
         await record("truncated address") {
-            let client = try TailcatClient(address: truncated, key: tunnel.clientKeys)
+            let client = try TailcatClient(address: truncated, key: tunnel.clientKeys, relay: nil)
             _ = try await client.dial(port: port, timeout: .seconds(5))
         }
         await record("address with trailing data") {
-            let client = try TailcatClient(address: extended, key: tunnel.clientKeys)
+            let client = try TailcatClient(address: extended, key: tunnel.clientKeys, relay: nil)
             _ = try await client.dial(port: port, timeout: .seconds(5))
         }
         await record("allowlist entry built from the address") {
@@ -524,7 +524,7 @@ struct TailcatTests {
         }
         let (client, dialed, _) = try await tunnel.connect()
         await tunnel.server.close()
-        let late = try TailcatClient(address: address, key: tunnel.clientKeys)
+        let late = try TailcatClient(address: address, key: tunnel.clientKeys, relay: nil)
         await record("dial to a closed server") {
             _ = try await late.dial(port: port, timeout: .seconds(4))
         }

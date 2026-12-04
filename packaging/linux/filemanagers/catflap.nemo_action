@@ -1,0 +1,10 @@
+[Nemo Action]
+Active=true
+Name=Send with Catflap
+Comment=Send selected files or folders
+Exec=catflap ui invoke attach %F
+Icon-Name=io.github.yigityazicilar.Catflap
+Selection=notnone
+Extensions=any;
+Quote=double
+Dependencies=catflap;

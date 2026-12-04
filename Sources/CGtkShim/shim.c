@@ -31,6 +31,13 @@ static void on_void(gpointer instance, gpointer data) {
     call(data, &event);
 }
 
+static gboolean on_bool(gpointer instance, gpointer data) {
+    cf_event event = {0};
+    event.object = instance;
+    call(data, &event);
+    return event.result != 0;
+}
+
 static void on_notify(gpointer instance, GParamSpec *spec, gpointer data) {
     cf_event event = {0};
     event.object = instance;
@@ -134,6 +141,7 @@ unsigned long cf_connect(void *instance, const char *signal, int shape, cf_handl
     GCallback callback;
     switch (shape) {
     case CF_SHAPE_VOID: callback = G_CALLBACK(on_void); break;
+    case CF_SHAPE_BOOL: callback = G_CALLBACK(on_bool); break;
     case CF_SHAPE_NOTIFY: callback = G_CALLBACK(on_notify); break;
     case CF_SHAPE_POINT: callback = G_CALLBACK(on_point); break;
     case CF_SHAPE_DROP_POINT: callback = G_CALLBACK(on_drop_point); break;

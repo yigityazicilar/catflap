@@ -193,7 +193,7 @@ public enum PeerOpen {
                             timeout: Duration = .seconds(30)) async throws -> PeerSession {
         let unreachable = PeerError.unreachable(device: device.name, lastSeenBuild: device.build)
         let client: TailcatClient
-        do { client = try TailcatClient(address: device.address, key: identity.clientKeys) } catch { throw unreachable }
+        do { client = try TailcatClient(address: device.address, key: identity.clientKeys, relay: identity.selfHostedRelay) } catch { throw unreachable }
         return try await dial(device, identity: identity, build: build, version: version, port: port, timeout: timeout, client: client)
     }
 

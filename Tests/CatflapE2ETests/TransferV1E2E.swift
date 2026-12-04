@@ -158,6 +158,7 @@ struct TransferV1E2E {
         defer { chmod(locked.path, 0o600) }
         let folder = try await offPool { try agents.a.command(["send", "--to", b, top.path], timeout: 120) }
         note("run 3: send exit \(folder.code)")
+        if folder.code != 0 { note("run 3: send said \(String(decoding: folder.output.prefix(600), as: UTF8.self))") }
         #expect(folder.code == 0)
         let folderRow = try folder.decode(TransferRecord.self)
         #expect(folderRow.kind == "folder" && folderRow.status == "ok")

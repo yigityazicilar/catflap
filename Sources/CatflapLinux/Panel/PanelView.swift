@@ -8,6 +8,8 @@ import Foundation
 /// panel actions task; until then those calls do nothing.
 protocol PanelActions: AnyObject {
     func send(_ payload: PanelPayload, to device: PanelDevice, keep: Bool)
+    /// "Open on <device>": the link goes to that device to be opened there.
+    func openThere(_ url: URL, on device: PanelDevice, keep: Bool)
     func attach()
     func openSettings()
     func setPaused(_ paused: Bool)
@@ -37,6 +39,8 @@ final class PanelView {
     private let scroller: OpaquePointer
     private let placeholder: OpaquePointer
     private let sendButton: OpaquePointer
+    /// "Open on <device>", shown while the field holds exactly one http(s) link.
+    private let openThereButton: OpaquePointer
     private let connectionLabel: OpaquePointer
     private let keepSwitch: OpaquePointer
     private let pauseButton: OpaquePointer
@@ -116,6 +120,12 @@ final class PanelView {
         if let label = gtk_button_get_child(sendButton.cast()) {
             gtk_label_set_ellipsize(OpaquePointer(label), PANGO_ELLIPSIZE_END)
         }
+        openThereButton = opaque(gtk_button_new_with_label(""))
+        gtk_widget_set_visible(openThereButton.cast(), 0)
+        // One place in the surface for both, so the order of its children stays as it was.
+        let sendArea = opaque(gtk_box_new(GTK_ORIENTATION_VERTICAL, 6))
+        gtk_box_append(sendArea.cast(), sendButton.cast())
+        gtk_box_append(sendArea.cast(), openThereButton.cast())
 
         let footer = opaque(gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8))
         connectionLabel = opaque(gtk_label_new(""))
@@ -136,7 +146,7 @@ final class PanelView {
             gtk_box_append(footer.cast(), widget.cast())
         }
 
-        for widget in [entry, attachButton, devicesBox, switcher, scroller, sendButton, footer] {
+        for widget in [entry, attachButton, devicesBox, switcher, scroller, sendArea, footer] {
             gtk_box_append(surface.cast(), widget.cast())
         }
         gtk_window_set_child(window.cast(), surface.cast())
@@ -204,6 +214,7 @@ final class PanelView {
             show(.history)
         }
         GLib.connect(sendButton, "clicked", Int32(CF_SHAPE_VOID)) { [weak self] _ in self?.sendCurrent() }
+        GLib.connect(openThereButton, "clicked", Int32(CF_SHAPE_VOID)) { [weak self] _ in self?.openThereCurrent() }
         GLib.connect(attachButton, "clicked", Int32(CF_SHAPE_VOID)) { [weak self] _ in self?.actions?.attach() }
         GLib.connect(settingsButton, "clicked", Int32(CF_SHAPE_VOID)) { [weak self] _ in self?.actions?.openSettings() }
         GLib.connect(pauseButton, "toggled", Int32(CF_SHAPE_VOID)) { [weak self] _ in
@@ -369,6 +380,30 @@ final class PanelView {
         controls.removeAll { $0.role == "button" && ($0.label.hasPrefix("Send") || $0.label.hasPrefix("Pair a device")) }
         controls.append(Control(role: "button", label: text))
         gtk_widget_set_sensitive(sendButton.cast(), currentPayload != nil && selectedDevice != nil ? 1 : 0)
+        updateOpenThere()
+    }
+
+    /// The link in the field, when "Open on <device>" can send it.
+    var openThereURL: URL? {
+        PanelText.openThereURL(text: fieldText, selected: selectedRow(), attachments: attached, device: selectedDevice)
+    }
+
+    private func updateOpenThere() {
+        controls.removeAll { $0.role == "button" && $0.label.hasPrefix("Open on ") }
+        guard openThereURL != nil, let device = selectedDevice else {
+            gtk_widget_set_visible(openThereButton.cast(), 0)
+            return
+        }
+        let text = "Open on \(device.name)"
+        gtk_button_set_label(openThereButton.cast(), text)
+        if let label = gtk_button_get_child(openThereButton.cast()) {
+            gtk_label_set_ellipsize(OpaquePointer(label), PANGO_ELLIPSIZE_END)
+        }
+        cf_accessible_label(openThereButton.cast(), text)
+        cf_accessible_description(openThereButton.cast(), "Open this link on \(device.name)")
+        gtk_widget_set_tooltip_text(openThereButton.cast(), "Open this link on \(device.name)")
+        controls.append(Control(role: "button", label: text))
+        gtk_widget_set_visible(openThereButton.cast(), 1)
     }
 
     private func pressReturn() {
@@ -386,6 +421,11 @@ final class PanelView {
     private func sendCurrent() {
         guard let payload = currentPayload, let device = selectedDevice else { return }
         actions?.send(payload, to: device, keep: gtk_switch_get_active(keepSwitch) == 0)
+    }
+
+    private func openThereCurrent() {
+        guard let url = openThereURL, let device = selectedDevice else { return }
+        actions?.openThere(url, on: device, keep: gtk_switch_get_active(keepSwitch) == 0)
     }
 
     func attach(_ uris: [String]) {

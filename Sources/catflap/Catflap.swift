@@ -18,7 +18,8 @@ struct Catflap: AsyncParsableCommand {
     static let configuration = CommandConfiguration(
         commandName: "catflap", abstract: "Local Catflap agent and control client.",
         subcommands: [Agent.self, Status.self, Devices.self, History.self, Toggle.self, UI.self,
-                      Pair.self, Unpair.self, Send.self, Transfers.self, Inbox.self, Clip.self, Audit.self, Version.self, EraseIdentity.self])
+                      Pair.self, Unpair.self, Send.self, Transfers.self, Inbox.self, Clip.self, Follow.self, Open.self,
+                      Audit.self, Version.self, SetRelay.self, RelayKeys.self, MigrateRelay.self, EraseIdentity.self])
 
     static func main() async {
         #if os(macOS)
@@ -102,7 +103,7 @@ struct Agent: AsyncParsableCommand {
             // Presence: pings on request, and every 60 s while a panel holds a watch lease.
             let identityServer = await runtime.identityServer
             let identity = await identityServer.identity
-            let presence = PresenceService(store: await runtime.store, clientKeys: identity.clientKeys)
+            let presence = PresenceService(store: await runtime.store, clientKeys: identity.clientKeys, relay: identity.selfHostedRelay)
             await presence.install(on: runtime)
             if let peers = await runtime.service(PeerService.self) {
                 // A device that answers a check admits this one: that confirms a new pairing,
@@ -135,6 +136,7 @@ struct Agent: AsyncParsableCommand {
             for await _ in signals { break }
             control.stop(); await task.value
             continuation.finish(); term.cancel(); interrupt.cancel()
+            await runtime.service(FollowService.self)?.drain()
             await platform?.stop()
             await presence.stop()
             await runtime.service(TransferService.self)?.stop()
@@ -206,11 +208,18 @@ struct UI: ParsableCommand {
         @Argument(help: "Absolute paths of files and folders, as a file manager's %F passes them.") var paths: [String] = []
         func run() throws {
             var arguments = ["action": action]
-            // Absolute paths: the agent does not share this command's working directory.
-            for path in paths where !path.hasPrefix("/") {
-                if options.json { print(try ControlJSON.text(ClientErrorOutput(error: "Paths given as arguments must be absolute."))) }
-                else { FileHandle.standardError.write(Data("Paths given as arguments must be absolute.\n".utf8)) }
-                throw ExitCode(64)
+            // The legacy control encoding delimits paths with newline characters.
+            // Refuse unsupported names before URL normalization or any agent request.
+            for path in file + paths {
+                let reason: String?
+                if !path.hasPrefix("/") { reason = "File paths must be absolute local paths." }
+                else if path.contains(where: \.isNewline) { reason = "File paths containing line separators are not supported." }
+                else { reason = nil }
+                if let reason {
+                    if options.json { print(try ControlJSON.text(ClientErrorOutput(error: reason))) }
+                    else { FileHandle.standardError.write(Data((reason + "\n").utf8)) }
+                    throw ExitCode(64)
+                }
             }
             let all = (file + paths).map { URL(fileURLWithPath: $0).standardizedFileURL.path }
             if !all.isEmpty { arguments["files"] = all.joined(separator: "\n") }

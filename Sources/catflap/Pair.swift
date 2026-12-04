@@ -28,9 +28,14 @@ struct Pair: ParsableCommand, AgentFeature {
         @OptionGroup var options: ClientOptions
         @Flag(name: .long, help: "Print the code and return; confirm later with \"catflap pair confirm\".")
         var noWait = false
+        @Option(name: .long, help: "Managed relay: the intended recipient’s registered public pairing key.")
+        var recipient: String?
         func run() throws {
             let client = PairClient(options)
-            var status = try client.request("pair.start")
+            // An older agent does not know the managed verb; it must not silently
+            // ignore a new argument on the legacy verb and publish a bearer code.
+            var status = try recipient.map { try client.request("pair.start-managed", ["recipient": $0]) }
+                ?? client.request("pair.start")
             while status.state == .starting { status = try client.poll() }
             try client.follow(status, wait: !noWait)
         }

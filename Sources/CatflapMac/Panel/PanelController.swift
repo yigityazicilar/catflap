@@ -615,6 +615,11 @@ final class PanelController: PanelWindowEvents, PanelViewActions, HoverBandEvent
     func viewSettings() { actions?.showSettings() }
     func viewRetry(_ rowID: String) { actions?.panelRetry(rowID) }
     func viewReveal(_ rowID: String) { actions?.panelReveal(rowID) }
+    func viewOpen(_ rowID: String) { actions?.panelOpen(rowID) }
+    func viewOpenThere() {
+        guard let url = model.openThereURL, let device = model.target else { return }
+        actions?.panelOpenThere(url, on: device.id, keep: !model.dontKeep)
+    }
     func viewCopy(_ rowID: String) { actions?.panelCopy(rowID) }
     func viewDelete(_ rowID: String) { actions?.panelDelete(rowID) }
 

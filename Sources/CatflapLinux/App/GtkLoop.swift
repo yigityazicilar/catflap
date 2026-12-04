@@ -7,13 +7,18 @@ import Foundation
 /// GTK wants one thread that owns the GLib default main context; every GTK call in this module
 /// happens on that thread, inside `perform` or inside a signal or timer callback.
 final class GtkLoop: @unchecked Sendable {
-    private let ended = DispatchSemaphore(value: 0)
+    private let ended = DispatchGroup()
+    private let lock = NSLock()
+    private var accepting = true
+    private var scheduled = false
+    private var jobs: [@Sendable () -> Void] = []
     private var loop: OpaquePointer?
     private var thread: pthread_t?
 
     /// Starts GTK on its own thread. Nil if no Wayland display can be opened.
     static func start() async -> GtkLoop? {
         let loop = GtkLoop()
+        loop.ended.enter()
         let started = await withCheckedContinuation { (ready: CheckedContinuation<Bool, Never>) in
             let thread = Thread { loop.run(ready) }
             thread.name = "catflap-gtk"
@@ -31,7 +36,8 @@ final class GtkLoop: @unchecked Sendable {
         g_set_application_name("Catflap")
         guard gtk_init_check() != 0 else {
             ready.resume(returning: false)
-            ended.signal()
+            lock.withLock { accepting = false }
+            ended.leave()
             return
         }
         adw_init()
@@ -41,25 +47,51 @@ final class GtkLoop: @unchecked Sendable {
         g_main_loop_run(loop)
         g_main_loop_unref(loop)
         loop = nil
-        ended.signal()
+        ended.leave()
     }
 
     var isCurrent: Bool { thread.map { pthread_equal($0, pthread_self()) != 0 } ?? false }
 
-    /// Runs `body` on the GTK thread and returns its result.
-    func perform<T: Sendable>(_ body: @escaping @Sendable () -> T) async -> T {
+    /// Nil means closed: the body was never accepted or invoked. Every accepted job is
+    /// settled exactly once on GTK before stop joins the thread; no cooperative wait.
+    @discardableResult
+    func perform<T: Sendable>(_ body: @escaping @Sendable () -> T) async -> T? {
         await withCheckedContinuation { continuation in
-            GLib.idle { continuation.resume(returning: body()) }
+            if !enqueue({ continuation.resume(returning: body()) }) { continuation.resume(returning: nil) }
         }
     }
-
-    /// Quits the loop and waits for the thread to finish, at most `limit`.
+    @discardableResult
+    func enqueue(_ body: @escaping @Sendable () -> Void) -> Bool {
+        lock.withLock {
+            guard accepting else { return false }
+            jobs.append(body); scheduleLocked(); return true
+        }
+    }
+    private func scheduleLocked() {
+        guard !scheduled else { return }
+        scheduled = true
+        GLib.idle { [self] in drainJobs() }
+    }
+    private func drainJobs() {
+        while true {
+            let (next, closing): ((@Sendable () -> Void)?, Bool) = lock.withLock {
+                guard !jobs.isEmpty else { scheduled = false; return (nil, !accepting) }
+                return (jobs.removeFirst(), false)
+            }
+            if let next { next(); continue }
+            if closing, let loop { g_main_loop_quit(loop) }
+            return
+        }
+    }
+    /// Call only after native callback owners have retired. Closing admission and queuing
+    /// the final drain share a lock, so no job can be stranded behind the quit request.
     func stop(limit: Duration = .seconds(3)) async {
-        await perform { [self] in if let loop { g_main_loop_quit(loop) } }
-        let ended = self.ended
-        let seconds = Double(limit.components.seconds)
+        lock.withLock {
+            if accepting { accepting = false; scheduleLocked() }
+        }
+        let seconds = Double(limit.components.seconds) + Double(limit.components.attoseconds) / 1e18
         await withCheckedContinuation { (done: CheckedContinuation<Void, Never>) in
-            DispatchQueue.global().async {
+            DispatchQueue.global().async { [ended] in
                 _ = ended.wait(timeout: .now() + seconds)
                 done.resume()
             }

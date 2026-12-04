@@ -61,14 +61,15 @@ final class DataControlWatcher: @unchecked Sendable {
                     cf_dc_type(connection, index).map { String(cString: $0) }
                 }
                 let representation = Self.representation(types)
+                let serial = cf_dc_selection_serial(connection)
                 let complete = DispatchSemaphore(value: 0)
                 Task {
                     do {
                         // Even an unsupported/empty offer reaches the gate: it invalidates a
                         // previous pending Keep, and a marker is checked before the reader.
-                        _ = try await history.ingest(offeredTypes: types, kind: representation?.kind ?? .text) { [self] in
+                        _ = try await history.ingestOffer(offeredTypes: types, kind: representation?.kind ?? .text) { [self] in
                             guard let representation else { throw ClipboardFailure.invalid }
-                            return try await read(representation)
+                            return try await read(representation, types: types, serial: serial)
                         }
                     } catch {
                         // An expired offer, invalid body or stalled source records nothing.
@@ -101,7 +102,7 @@ final class DataControlWatcher: @unchecked Sendable {
         return nil
     }
 
-    private func read(_ representation: Representation) async throws -> ClipboardContent {
+    private func read(_ representation: Representation, types: [String], serial: UInt64) async throws -> CapturedClipboardOffer {
         try await withCheckedThrowingContinuation { continuation in
             Thread.detachNewThread { [self] in
                 // There is no simultaneous dispatch while ingest's reader is active. Stop
@@ -110,10 +111,19 @@ final class DataControlWatcher: @unchecked Sendable {
                     continuation.resume(throwing: ClipboardFailure.invalid)
                     return
                 }
+                var origin: ClipboardOrigin?
+                if types.contains(ClipboardOrigin.linuxType) {
+                    var marker = Data(count: 4097), size = 0
+                    let result = marker.withUnsafeMutableBytes {
+                        cf_dc_receive_for_serial(connection, serial, ClipboardOrigin.linuxType, $0.bindMemory(to: UInt8.self).baseAddress, $0.count, &size)
+                    }
+                    guard result == 1 else { continuation.resume(throwing: ClipboardFailure.invalid); return }
+                    if size <= 4096 { marker.count = size; origin = try? JSONDecoder().decode(ClipboardOrigin.self, from: marker) }
+                }
                 var bytes = Data(count: representation.limit + 1)
                 var count = 0
                 let result = bytes.withUnsafeMutableBytes { buffer in
-                    cf_dc_receive(connection, representation.mime,
+                    cf_dc_receive_for_serial(connection, serial, representation.mime,
                                   buffer.bindMemory(to: UInt8.self).baseAddress, buffer.count, &count)
                 }
                 guard result == 1 else {
@@ -138,7 +148,7 @@ final class DataControlWatcher: @unchecked Sendable {
                     }
                     bytes = Data(entries.joined(separator: "\n").utf8)
                 }
-                continuation.resume(returning: ClipboardContent(kind: kind, data: bytes, mime: representation.mime))
+                continuation.resume(returning: CapturedClipboardOffer(content: ClipboardContent(kind: kind, data: bytes, mime: representation.mime), origin: origin))
             }
         }
     }

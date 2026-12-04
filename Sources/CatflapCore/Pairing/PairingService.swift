@@ -96,10 +96,14 @@ public struct PairingStatus: Codable, Sendable, Equatable {
 }
 
 public enum PairingError: Error, Sendable, Equatable, LocalizedError {
-    case busy, invalidCode, nothingToConfirm
+    case busy, closing, invalidCode, nothingToConfirm, invalidRecipient, relayRequired, managedRequired
     public var errorDescription: String? {
         switch self {
+        case .invalidRecipient: "A different device’s registered public pairing key is required."
+        case .relayRequired: "Select the managed relay before enrolling for pairing."
+        case .managedRequired: "Managed pairing requires enrollment and a recipient-bound invitation."
         case .busy: "A pairing is already in progress. Decline it first."
+        case .closing: "The previous pairing is still closing. Try again in a moment."
         case .invalidCode: "This is not a Catflap pairing code."
         case .nothingToConfirm: "No pairing is waiting for confirmation."
         }
@@ -109,7 +113,7 @@ public enum PairingError: Error, Sendable, Equatable, LocalizedError {
 /// Why a pairing ended without a device. Each ends with nothing stored.
 enum PairingFailure: Error {
     case expired, declined, peerDeclined, timedOut, connectionLost, codeUsed, unreachable
-    case versionMismatch(String), protocolViolation, ownCode
+    case versionMismatch(String), protocolViolation, ownCode, relayMismatch
     var message: String {
         switch self {
         case .expired: "The pairing code expired."
@@ -122,6 +126,7 @@ enum PairingFailure: Error {
         case .versionMismatch(let device): "Update Catflap on \(device)"
         case .protocolViolation: "The other device broke the pairing protocol."
         case .ownCode: "This code was made on this device."
+        case .relayMismatch: "Both devices must use the same configured relay."
         }
     }
 }
@@ -138,6 +143,12 @@ public actor PairingService {
     private var events: AsyncStream<Event>.Continuation?
     private var throwawayServer: TailcatServer?
     private var joinClient: TailcatClient?
+    // A persistent pairing node must not start a second tunnel during teardown.
+    private var managedTunnelInUse = false
+    private var managedClose: Task<Void, Never>?
+    private var beforeManagedCloseForTesting: (@Sendable () async -> Void)?
+    func setBeforeManagedCloseForTesting(_ hook: (@Sendable () async -> Void)?) { beforeManagedCloseForTesting = hook }
+    func managedTunnelInUseForTesting() -> Bool { managedTunnelInUse }
     private var checks: [String: CheckStatus] = [:]
 
     enum Event: Sendable {
@@ -171,8 +182,13 @@ public actor PairingService {
 
     /// Starts a throwaway server and returns its code, or the `starting` state if the server
     /// takes longer than about four seconds; poll `currentStatus()` then.
-    public func start() async throws -> PairingStatus {
+    public func start(recipient: String? = nil) async throws -> PairingStatus {
+        let identity = await runtime.identityServer.identity
         guard !status.isActive else { throw PairingError.busy }
+        // Declining cannot help here: the previous tunnel on the pairing node is still closing.
+        guard !managedTunnelInUse else { throw PairingError.closing }
+        let offer = try PairingOffer(identity: identity, recipient: recipient)
+        managedTunnelInUse = identity.pairingNode != nil
         let (id, stream) = begin(.initiator, state: .starting)
         let lifetime = configuration.codeLifetime
         // Capture one deadline before either detached task can be delayed by scheduling.
@@ -183,7 +199,7 @@ public actor PairingService {
         if configuration.codeExpiryTimerEnabled {
             Task.detached { try? await Task.sleep(until: expiry, clock: .continuous); await self.expire(id) }
         }
-        Task.detached { await self.runInitiator(id, stream, expiry: expiry) }
+        Task.detached { await self.runInitiator(id, stream, expiry: expiry, offer: offer, relay: identity.selfHostedRelay) }
         let deadline = ContinuousClock.now + .seconds(4)
         while session == id && status.state == .starting && .now < deadline {
             try? await Task.sleep(for: .milliseconds(50))
@@ -192,11 +208,29 @@ public actor PairingService {
     }
 
     /// Joins the device that made `code`. Returns at once; poll `currentStatus()`.
-    public func join(code text: String) throws -> PairingStatus {
+    public func join(code text: String) async throws -> PairingStatus {
+        let identity = await runtime.identityServer.identity
         guard !status.isActive else { throw PairingError.busy }
-        guard let code = PairingCode(text) else { throw PairingError.invalidCode }
+        // Declining cannot help here: the previous tunnel on the pairing node is still closing.
+        guard !managedTunnelInUse else { throw PairingError.closing }
+        let address: String, key: TailcatKeys, peerNode: String?
+        if let node = identity.pairingNode {
+            guard let code = ManagedPairingCode(text) else { throw PairingError.managedRequired }
+            guard code.recipient == node.publicKey else { throw PairingError.invalidRecipient }
+            guard identity.selfHostedRelay?.admits(address: code.address) == true,
+                  let server = TailcatKeys.serverPublicKey(in: code.address),
+                  ManagedPairingNode.isPublicKey(server),
+                  ![node.publicKey, identity.clientKeys.publicKey, identity.serverKeys.publicKey].contains(server)
+            else { throw PairingError.invalidCode }
+            address = code.address; key = node.clientKeys; peerNode = server
+            managedTunnelInUse = true
+        } else {
+            guard let code = PairingCode(text) else { throw PairingError.invalidCode }
+            address = code.address; key = TailcatKeys(privateKey: code.clientKey, publicKey: "", presharedKey: "")
+            peerNode = nil
+        }
         let (id, stream) = begin(.joiner, state: .connecting)
-        Task.detached { await self.runJoiner(id, stream, code: code) }
+        Task.detached { await self.runJoiner(id, stream, address: address, key: key, peerNode: peerNode) }
         return status
     }
 
@@ -213,7 +247,7 @@ public actor PairingService {
         events?.yield(.local(confirm: false))
         let early = [.starting, .waiting, .connecting].contains(status.state)
         finish(id, .declined)
-        if early { await closeTunnel() }
+        if early { await closeTunnel(waiting: false) }
         return status
     }
 
@@ -241,13 +275,26 @@ public actor PairingService {
         guard session == id, status.isActive, status.state != .exchanging else { return }
         events?.yield(.timeout)
         finish(id, .expired)
-        await closeTunnel()
+        await closeTunnel(waiting: false)
     }
 
-    private func closeTunnel() async {
+    /// `waiting: false` starts a managed close without joining it, so `pair.status` and
+    /// `pair.decline` answer while it runs; the run task's `end()` joins it before it clears
+    /// the fence. A native close has no deadline, so the fence is never lifted early.
+    private func closeTunnel(waiting: Bool = true) async {
+        if let managedClose { if waiting { await managedClose.value }; return }
         let server = throwawayServer, client = joinClient
         throwawayServer = nil; joinClient = nil
-        await server?.close(); await client?.close()
+        if managedTunnelInUse {
+            // Decline/expiry can start a native close before the run task reaches end().
+            // Both must join the same close before releasing this persistent DERP identity.
+            let hook = beforeManagedCloseForTesting
+            let close = Task<Void, Never> { await hook?(); await server?.close(); await client?.close() }
+            managedClose = close
+            if waiting { await close.value }
+        } else {
+            await server?.close(); await client?.close()
+        }
     }
 
     private func wrap(_ connection: TailcatConnection, _ role: PairingRole) -> WireConnection {
@@ -256,29 +303,36 @@ public actor PairingService {
 
     private func myHello(exchangeKey: Curve25519.KeyAgreement.PrivateKey) async throws -> Data {
         let identity = await runtime.identityServer.identity
-        return try WireCodec.header(PairHello(v: configuration.version, deviceID: identity.id, name: configuration.name,
-                                              clientKey: identity.clientKeys.publicKey,
-                                              exchangeKey: exchangeKey.publicKey.rawRepresentation.base64EncodedString(),
-                                              build: configuration.build, nonce: Nonce.make()))
+        var hello = PairHello(v: configuration.version, deviceID: identity.id, name: configuration.name,
+                              clientKey: identity.clientKeys.publicKey,
+                              exchangeKey: exchangeKey.publicKey.rawRepresentation.base64EncodedString(),
+                              build: configuration.build, nonce: Nonce.make())
+        if identity.pairingNode != nil { hello.serverKey = identity.serverKeys.publicKey }
+        return try WireCodec.header(hello)
     }
 
     // MARK: The two roles
 
-    private func runInitiator(_ id: UUID, _ events: AsyncStream<Event>, expiry: ContinuousClock.Instant) async {
+    private func runInitiator(_ id: UUID, _ events: AsyncStream<Event>, expiry: ContinuousClock.Instant,
+                              offer: PairingOffer, relay: SelfHostedRelay?) async {
         var wire: WireConnection?
         var handedOver = false
         do {
-            let joinKeys = try TailcatKeys.generate()
-            // The throwaway server admits only the one-time key carried in the code.
-            let server = try TailcatServer(config: .init(keys: try TailcatKeys.generate(), allowedClients: [joinKeys.publicKey]))
-            guard session == id, status.isActive else { await server.close(); return }
+            let server = try TailcatServer(config: .init(keys: try offer.serverKeys(), allowedClients: [offer.allowedClient], region: relay?.region))
+            guard session == id, status.isActive else { await server.close(); throw PairingFailure.declined }
             throwawayServer = server
             let listener = try await server.listen(port: PairingProtocol.port, timeout: .seconds(30))
             let info = try await server.info(timeout: .seconds(10))
+            guard relay?.admits(address: info.address) != false else { throw PairingFailure.relayMismatch }
+            let peerNode: String?
+            if case .managed(let node, let recipient) = offer {
+                guard TailcatKeys.serverPublicKey(in: info.address) == node.publicKey else { throw PairingFailure.protocolViolation }
+                peerNode = recipient
+            } else { peerNode = nil }
             guard ContinuousClock.now < expiry else { throw PairingFailure.expired }
             update(id) {
                 $0.state = .waiting
-                $0.code = PairingCode(address: info.address, clientKey: joinKeys.privateKey).encoded
+                $0.code = offer.code(address: info.address)
             }
             // Accept until one connection delivers bytes. An empty or silent one is not an
             // attempt and does not use the code up.
@@ -353,7 +407,7 @@ public actor PairingService {
             }
             let transcript = PairingDigits.transcript(joinerHello: revealed.header, initiatorHello: mine)
             handedOver = true
-            try await confirmAndExchange(id, wire, events, role: .initiator, peer: peer, exchangeKey: exchangeKey,
+            try await confirmAndExchange(id, wire, events, role: .initiator, peer: peer, peerNode: peerNode, exchangeKey: exchangeKey,
                                          transcript: transcript, readDeadline: expiry)
         } catch {
             await fail(id, error, wire: wire)
@@ -366,11 +420,14 @@ public actor PairingService {
         await end(id, wire)
     }
 
-    private func runJoiner(_ id: UUID, _ events: AsyncStream<Event>, code: PairingCode) async {
+    private func runJoiner(_ id: UUID, _ events: AsyncStream<Event>, address: String,
+                           key: TailcatKeys, peerNode: String?) async {
         var wire: WireConnection?
         do {
-            let client = try TailcatClient(address: code.address, key: TailcatKeys(privateKey: code.clientKey, publicKey: "", presharedKey: ""))
-            guard session == id, status.isActive else { await client.close(); return }
+            let relay = await runtime.identityServer.identity.selfHostedRelay
+            guard relay?.admits(address: address) != false else { throw PairingFailure.relayMismatch }
+            let client = try TailcatClient(address: address, key: key, relay: relay)
+            guard session == id, status.isActive else { await client.close(); throw PairingFailure.declined }
             joinClient = client
             let connection: TailcatConnection
             do { connection = try await Dialer.dial(client, port: PairingProtocol.port, timeout: configuration.dialTimeout) }
@@ -387,12 +444,12 @@ public actor PairingService {
             guard let answer else { throw PairingFailure.unreachable }
             if answer.type == Mismatch.type { throw PairingFailure.versionMismatch("the other device") }
             guard let peer = try? answer.decode(PairHello.self), peer.isWellFormed else { throw PairingFailure.protocolViolation }
-            if peer.v != configuration.version { throw PairingFailure.versionMismatch(peer.name) }
+            if peer.v != configuration.version { throw PairingFailure.versionMismatch(peerNode == nil ? peer.name : "the other device") }
             try await tunnel.send(header: mine, timeout: .seconds(10))
             let transcript = PairingDigits.transcript(joinerHello: mine, initiatorHello: answer.header)
             let limit = configuration.confirmTimeout
             Task.detached { try? await Task.sleep(for: limit); await self.timeOut(id) }
-            try await confirmAndExchange(id, tunnel, events, role: .joiner, peer: peer, exchangeKey: exchangeKey,
+            try await confirmAndExchange(id, tunnel, events, role: .joiner, peer: peer, peerNode: peerNode, exchangeKey: exchangeKey,
                                          transcript: transcript, readDeadline: .now + limit)
         } catch {
             await fail(id, error, wire: wire)
@@ -408,10 +465,19 @@ public actor PairingService {
     // MARK: Confirmation and exchange
 
     private func confirmAndExchange(_ id: UUID, _ wire: WireConnection, _ events: AsyncStream<Event>, role: PairingRole,
-                                    peer: PairHello, exchangeKey: Curve25519.KeyAgreement.PrivateKey, transcript: Data,
+                                    peer: PairHello, peerNode: String?, exchangeKey: Curve25519.KeyAgreement.PrivateKey, transcript: Data,
                                     readDeadline: ContinuousClock.Instant) async throws {
         let identity = await runtime.identityServer.identity
         guard peer.deviceID != identity.id else { throw PairingFailure.ownCode }
+        if let peerNode, let local = identity.pairingNode {
+            guard let server = peer.serverKey, ManagedPairingNode.isPublicKey(server),
+                  ManagedPairingNode.isPublicKey(peer.clientKey),
+                  Set([server, peer.clientKey, peerNode, local.publicKey,
+                       identity.clientKeys.publicKey, identity.serverKeys.publicKey]).count == 6,
+                  try await !runtime.store.devices().contains(where: {
+                      $0.id == peer.deviceID || $0.clientPublicKey == peer.clientKey || TailcatKeys.serverPublicKey(in: $0.address) == server
+                  }) else { throw PairingFailure.protocolViolation }
+        }
         guard session == id, status.isActive else { throw PairingFailure.declined }
         // The exchange key's private half lives only here, in memory, for this pairing.
         let shared: Data
@@ -467,6 +533,14 @@ public actor PairingService {
                               let contents = try? PairingSeal.open(keys.box, shared: shared, transcript: transcript,
                                                                    sealedBy: peerRole) else {
                             // Tell the peer, so it does not store either.
+                            try? await wire.send(PairDecline(), timeout: .seconds(5))
+                            throw PairingFailure.protocolViolation
+                        }
+                        guard identity.selfHostedRelay?.admits(address: contents.address) != false else {
+                            try? await wire.send(PairDecline(), timeout: .seconds(5))
+                            throw PairingFailure.relayMismatch
+                        }
+                        if peerNode != nil, TailcatKeys.serverPublicKey(in: contents.address) != peer.serverKey {
                             try? await wire.send(PairDecline(), timeout: .seconds(5))
                             throw PairingFailure.protocolViolation
                         }
@@ -560,6 +634,7 @@ public actor PairingService {
         if status.isActive { finish(id, .connectionLost) }
         events?.finish(); events = nil
         await closeTunnel()
+        if session == id { managedClose = nil; managedTunnelInUse = false }
     }
 
     // MARK: Connection check
