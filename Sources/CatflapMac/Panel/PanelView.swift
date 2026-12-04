@@ -19,6 +19,8 @@ protocol PanelViewActions: AnyObject {
     func viewSend()
     func viewRetry(_ rowID: String)
     func viewReveal(_ rowID: String)
+    func viewOpen(_ rowID: String)
+    func viewOpenThere()
     func viewCopy(_ rowID: String)
     func viewDelete(_ rowID: String)
     func viewDrag(inside: Bool)
@@ -54,6 +56,8 @@ final class PanelView: NSView, NSTextFieldDelegate, NSTableViewDataSource, NSTab
     private let emptyDetail = NSTextField(labelWithString: "")
     private let resume = NSButton(title: "Resume", target: nil, action: nil)
     let send = NSButton(title: "", target: nil, action: nil)
+    /// "Open on <device>", shown while the field holds exactly one http(s) link.
+    let openThere = NSButton(title: "", target: nil, action: nil)
     /// How the last send went.
     private let sendLine = NSTextField(wrappingLabelWithString: "")
     private let pair = NSButton(title: "Pair a device\u{2026}", target: nil, action: nil)
@@ -215,6 +219,11 @@ final class PanelView: NSView, NSTextFieldDelegate, NSTableViewDataSource, NSTab
         // Return is handled by the field and the window, not as a key equivalent, so that
         // Return while an input method is composing only commits the composition.
         send.toolTip = "Return"
+        openThere.target = self
+        openThere.action = #selector(openTherePressed)
+        openThere.bezelStyle = .push
+        openThere.controlSize = .regular
+        openThere.isHidden = true
         sendLine.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
         sendLine.textColor = .secondaryLabelColor
         sendLine.maximumNumberOfLines = 2
@@ -244,7 +253,7 @@ final class PanelView: NSView, NSTextFieldDelegate, NSTableViewDataSource, NSTab
         footer.orientation = .horizontal
         footer.spacing = 6
 
-        let stack = NSStackView(views: [top, attachmentRow, deviceStrip, noDevices, listSwitch, listArea, send, sendLine, footer])
+        let stack = NSStackView(views: [top, attachmentRow, deviceStrip, noDevices, listSwitch, listArea, send, openThere, sendLine, footer])
         stack.orientation = .vertical
         stack.alignment = .leading
         stack.spacing = 8
@@ -351,6 +360,13 @@ final class PanelView: NSView, NSTextFieldDelegate, NSTableViewDataSource, NSTab
         send.title = model.sendLabel { ($0 as NSString).size(withAttributes: [.font: font]).width <= room }
         send.isEnabled = model.canSend
         send.setAccessibilityLabel(send.title)
+        if model.openThereURL != nil, let target = model.target {
+            openThere.title = "Open on \(target.name)"
+            openThere.setAccessibilityLabel("Open this link on \(target.name)")
+            openThere.isHidden = false
+        } else {
+            openThere.isHidden = true
+        }
 
         let reach = model.target?.reach ?? .unknown
         switch reach {
@@ -383,15 +399,17 @@ final class PanelView: NSView, NSTextFieldDelegate, NSTableViewDataSource, NSTab
         case "pair": button = pair
         case "settings": button = settings
         case "send": button = send
+        case "open-there": button = openThere
         case "pause": button = pause
         case "remove-attachments": button = removeAttachments
-        case "copy", "delete", "retry", "reveal":
+        case "copy", "delete", "retry", "reveal", "open":
             guard let rowID, let index = rows.firstIndex(where: { $0.id == rowID }),
                   let cell = table.view(atColumn: 0, row: index, makeIfNecessary: true) as? PanelRowView else { return nil }
             button = switch control {
             case "copy": cell.copyButton
             case "delete": cell.deleteButton
             case "retry": cell.retry
+            case "open": cell.open
             default: cell.reveal
             }
         default: button = nil
@@ -459,6 +477,8 @@ final class PanelView: NSView, NSTextFieldDelegate, NSTableViewDataSource, NSTab
         cell.retry.action = #selector(retryPressed(_:))
         cell.reveal.target = self
         cell.reveal.action = #selector(revealPressed(_:))
+        cell.open.target = self
+        cell.open.action = #selector(openPressed(_:))
         cell.copyButton.target = self
         cell.copyButton.action = #selector(copyPressed(_:))
         cell.deleteButton.target = self
@@ -513,6 +533,8 @@ final class PanelView: NSView, NSTextFieldDelegate, NSTableViewDataSource, NSTab
     @objc private func pairPressed() { actions?.viewPair() }
     @objc private func settingsPressed() { actions?.viewSettings() }
     @objc private func sendPressed() { actions?.viewSend() }
+    @objc private func openTherePressed() { actions?.viewOpenThere() }
+    @objc private func openPressed(_ sender: NSButton) { if let id = sender.identifier?.rawValue { actions?.viewOpen(id) } }
     @objc private func pausePressed() { actions?.viewTogglePause() }
     @objc private func dontKeepSwitched() { actions?.viewSetDontKeep(dontKeep.state == .on) }
     @objc private func listSwitched() { actions?.viewSelectList(listSwitch.selectedSegment == 1 ? .history : .clipboard) }
@@ -563,6 +585,7 @@ final class DeviceChip: NSButton {
 final class PanelRowView: NSTableCellView {
     let retry = NSButton(title: "Retry", target: nil, action: nil)
     let reveal = NSButton(title: "Reveal", target: nil, action: nil)
+    let open = NSButton(title: "Open", target: nil, action: nil)
     let copyButton = NSButton()
     let deleteButton = NSButton()
     /// The row's buttons by the names VoiceOver offers them under.
@@ -608,7 +631,7 @@ final class PanelRowView: NSTableCellView {
         time.textColor = .tertiaryLabelColor
         time.setContentCompressionResistancePriority(.required, for: .horizontal)
         var parts: [NSView] = [glyph, column]
-        for (button, shown) in [(retry, row.canRetry), (reveal, row.canReveal)] where shown {
+        for (button, shown) in [(retry, row.canRetry), (reveal, row.canReveal), (open, row.canOpen)] where shown {
             button.bezelStyle = .push
             button.controlSize = .small
             button.identifier = .init(row.id)
@@ -641,7 +664,7 @@ final class PanelRowView: NSTableCellView {
         ])
         setAccessibilityElement(true)
         setAccessibilityLabel(spoken + ", " + time.stringValue)
-        setAccessibilityCustomActions(["Retry", "Reveal", "Copy", "Delete"].filter { spokenButtons[$0] != nil }.map {
+        setAccessibilityCustomActions(["Retry", "Reveal", "Open", "Copy", "Delete"].filter { spokenButtons[$0] != nil }.map {
             NSAccessibilityCustomAction(name: $0, target: self, selector: #selector(performSpokenAction(_:)))
         })
     }

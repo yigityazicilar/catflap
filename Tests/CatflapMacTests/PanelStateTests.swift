@@ -6,6 +6,23 @@ import Testing
 /// The panel table's open, focus and close rules, and the Design brief's keyboard rules,
 /// checked with explicit time instead of waiting.
 struct PanelStateTests {
+    @Test func testOpenThereIsOfferedOnlyForOneLinkWithNothingElseToSend() {
+        var model = PanelModel()
+        model.setFilter("https://example.org/a")
+        #expect(model.openThereURL == nil, "no device to open it on")
+        model.update(devices: [PanelDevice(id: "d", name: "Desk", reach: .reachable)], clipboard: [], history: [], paused: false)
+        #expect(model.openThereURL?.absoluteString == "https://example.org/a")
+        model.setFilter("HTTPS://Example.org:443/a\n")
+        #expect(model.openThereURL?.absoluteString == "https://example.org/a")
+        for text in ["two https://a.example https://b.example", "ftp://example.org/x", "just words", ""] {
+            model.setFilter(text)
+            #expect(model.openThereURL == nil, "\(text)")
+        }
+        model.setFilter("https://example.org/a")
+        model.attachments = [URL(fileURLWithPath: "/tmp/x")]
+        #expect(model.openThereURL == nil, "attached files are what would be sent")
+    }
+
     private let start = Date(timeIntervalSinceReferenceDate: 1_000_000)
     private func at(_ seconds: TimeInterval) -> Date { start.addingTimeInterval(seconds) }
 

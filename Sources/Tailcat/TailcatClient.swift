@@ -10,8 +10,14 @@ public final class TailcatClient: Sendable {
     var handle: tc_handle { owned.handle }
 
     /// Creates the client without network access. `address` is the server's secret address;
-    /// `key` is this device's client key (only its private key is used).
-    public init(address: String, key: TailcatKeys) throws {
+    /// `key` is this device's client key (only its private key is used). `relay` has no
+    /// default: every caller passes its identity's selected relay, or nil deliberately for
+    /// the public map, so a new call site cannot skip the relay pin by leaving it out.
+    public init(address: String, key: TailcatKeys, relay: SelfHostedRelay?) throws {
+        // A missed cutover is not permission to dial the old relay or discover the public map.
+        guard relay?.admits(address: address) != false else {
+            throw TailcatError(.invalidArgument, "client.new", detail: "peer location does not match the selected relay")
+        }
         secrets = [address] + key.secrets
         let object: [String: Any] = ["address": address, "key": key.privateKey]
         let json = try JSONSerialization.data(withJSONObject: object)

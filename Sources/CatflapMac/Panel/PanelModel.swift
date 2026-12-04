@@ -1,4 +1,5 @@
 #if os(macOS)
+import CatflapCore
 import Foundation
 
 /// One row of the panel's list, already reduced to what the panel shows.
@@ -17,6 +18,8 @@ struct PanelRow: Sendable, Equatable {
     let payloadName: String
     let canRetry: Bool
     let canReveal: Bool
+    /// A received text that is exactly one http(s) link: Open asks to open it on this Mac.
+    var canOpen = false
 }
 
 struct PanelDevice: Sendable, Equatable {
@@ -52,6 +55,13 @@ struct PanelModel: Sendable, Equatable {
     private(set) var targetID: String?
 
     var target: PanelDevice? { devices.first { $0.id == targetID } ?? devices.first }
+
+    /// The field's text when it is exactly one http(s) link and nothing else would be sent:
+    /// "Open on <device>" sends it to be opened there.
+    var openThereURL: URL? {
+        guard selectedID == nil, attachments.isEmpty, target != nil else { return nil }
+        return LinkNormalizer.normalize(filter.trimmingCharacters(in: .whitespacesAndNewlines))
+    }
 
     /// The rows of the current list that match the field.
     var rows: [PanelRow] {

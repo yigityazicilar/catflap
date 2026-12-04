@@ -170,13 +170,15 @@ func posixMode(_ url: URL) throws -> Int {
         #expect(try FileManager.default.contentsOfDirectory(atPath: f.inbox.directory.path).isEmpty)
     }
     @Test func testThirdConcurrentReceiveIsRefused() async throws {
-        var limits = TransferLimits(); limits.idle = .milliseconds(500)
+        // Both stalled receives must still hold their slots when the third arrives: a busy CI
+        // runner can take seconds to start them, so their idle limit has that much room.
+        var limits = TransferLimits(); limits.idle = .seconds(15)
         let f = try TransferFixture(limits: limits); defer { f.cleanup() }
         func script(_ id: String) throws -> TransferScript { TransferScript(try offerFrame(id: id, name: id, size: 1, mime: "data"), stall: true) }
         let a = try script("a"), b = try script("b"), c = try script("c")
         let first = Task { await f.service.receive(deviceID: "peer", connection: WireConnection(a)) }
         let second = Task { await f.service.receive(deviceID: "peer", connection: WireConnection(b)) }
-        let ready = try await waitUntil(timeout: .seconds(2)) {
+        let ready = try await waitUntil(timeout: .seconds(10)) {
             let firstCount = try await a.frames().count
             let secondCount = try await b.frames().count
             return firstCount == 1 && secondCount == 1

@@ -47,8 +47,11 @@ final class X11ClipboardE2E: XCTestCase {
         try copy(session, "after the marked copy")
         XCTAssertTrue(try captured(session, "after the marked copy"), "capture stopped after the marked copy")
         let requests = try String(contentsOf: log, encoding: .utf8).split(whereSeparator: \.isNewline).map(String.init)
-        XCTAssertEqual(requests.filter { $0 != "owner" && $0 != "cleared" }, ["TARGETS"],
-                       "the marked copy's owner was asked for more than its targets")
+        // The watcher asks once; the agent's GTK clipboard (the Follow publisher's display
+        // connection) may ask for the targets too when the owner changes. Never for content.
+        let asked = requests.filter { $0 != "owner" && $0 != "cleared" }
+        XCTAssertTrue(!asked.isEmpty && asked.allSatisfy { $0 == "TARGETS" },
+                      "the marked copy's owner was asked for more than its targets: \(asked)")
         XCTAssertFalse(try session.items().contains { $0.text == "marked x11 secret" }, "the marked copy was recorded")
     }
 }

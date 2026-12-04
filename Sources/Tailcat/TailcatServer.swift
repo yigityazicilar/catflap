@@ -116,6 +116,20 @@ public final class TailcatServer: Sendable {
         return TailcatListener(handle: result.value, server: self)
     }
 
+    /// Start only to obtain the native address. Do not open an application listener.
+    public func start(timeout: Duration) async throws {
+        let server = owned.handle
+        let result = try await BlockingCall.run("server.start", resource: server, timeout: timeout) { [owned] token in
+            _ = owned
+            var error: UnsafeMutablePointer<CChar>?
+            let status = tc_server_start(server, token, &error)
+            return CReturn(status: status, value: (), message: takeCString(error))
+        }
+        guard result.status == statusOK else {
+            throw TailcatError(status: result.status, operation: "server.start", message: result.message, secrets: secrets)
+        }
+    }
+
     /// The started server's address, public key and relay region.
     public func info(timeout: Duration? = nil) async throws -> TailcatServerInfo {
         let server = owned.handle
@@ -149,8 +163,9 @@ public final class TailcatServer: Sendable {
         return TailcatServerInfo(address: address, publicKey: publicKey, region: region(of: address))
     }
 
-    /// Reads the relay region out of an address, locally.
-    private static func region(of address: String) -> TailcatRegion? {
+    /// Only the native parser interprets the secret address. Its public metadata omits the PSK.
+    private static func metadata(of address: String) -> [String: Any]? {
+        guard !address.utf8.contains(0) else { return nil }
         var bytes = Array(address.utf8CString)
         var out: UnsafeMutablePointer<CChar>?
         var error: UnsafeMutablePointer<CChar>?
@@ -160,9 +175,26 @@ public final class TailcatServer: Sendable {
         guard status == statusOK, let json,
               let object = try? JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any]
         else { return nil }
+        return object
+    }
+
+    /// A location update must retain the previously paired server, not just its relay.
+    public static func sameServer(old: String, new: String) -> Bool {
+        guard let before = metadata(of: old), let after = metadata(of: new),
+              let key = before["public_key"] as? String, !key.isEmpty,
+              after["public_key"] as? String == key,
+              let disco = before["disco_public_key"] as? String, !disco.isEmpty,
+              after["disco_public_key"] as? String == disco,
+              before["has_preshared_key"] as? Bool == true,
+              after["has_preshared_key"] as? Bool == true else { return false }
+        return true
+    }
+
+    static func region(of address: String) -> TailcatRegion? {
+        guard let object = metadata(of: address) else { return nil }
         if let id = object["region_id"] as? Int, id != 0 { return .id(id) }
         // The address embeds the region it was created in as a one-element list of records.
-        if let records = object["regions"] as? [[String: Any]], let record = records.first,
+        if let records = object["regions"] as? [[String: Any]], records.count == 1, let record = records.first,
            let data = try? JSONSerialization.data(withJSONObject: record, options: [.sortedKeys]) {
             return .record(String(decoding: data, as: UTF8.self))
         }

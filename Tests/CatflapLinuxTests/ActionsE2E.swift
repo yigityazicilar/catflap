@@ -119,7 +119,7 @@ final class LinuxActionsE2E: XCTestCase {
         // The started file arrives, and the panel's last word on the batch still names the other.
         XCTAssertTrue(try session.eventually(60) {
             try session.history(peer: true).contains { $0.direction == "received" && $0.status == "ok" && $0.sha256 == keptHash }
-        })
+        }, session.transferTrail())
         var message = ""
         XCTAssertTrue(try session.eventually(30) { message = try session.describe().message; return message.hasPrefix("Sent kept.txt to ") })
         XCTAssertTrue(message.contains("gone.txt was not sent"), message)
@@ -218,7 +218,7 @@ final class LinuxActionsE2E: XCTestCase {
         let device = try XCTUnwrap(session.devices().first)
         let menu = session.root.appendingPathComponent("share/kio/servicemenus/io.github.yigityazicilar.Catflap.desktop")
         XCTAssertTrue(session.eventually {
-            ((try? String(contentsOf: menu, encoding: .utf8)) ?? "").contains("send --to \(device.id) --file %f")
+            ((try? String(contentsOf: menu, encoding: .utf8)) ?? "").contains("send --to \(device.id) %f")
         }, "Dolphin's menu does not list the paired device")
         _ = try session.catflap(["clip", "add", "--text", "listed before the fault"])
         _ = try session.catflap(["toggle"])
@@ -246,7 +246,7 @@ final class LinuxActionsE2E: XCTestCase {
         XCTAssertTrue(during.rows == before.rows, "the panel shows \(during.rows.count) clipboard rows, \(before.rows.count) before")
         let menuDuring = (try? String(contentsOf: menu, encoding: .utf8)) ?? ""
         XCTAssertTrue(menuDuring == menuBefore,
-                      "Dolphin's menu was rewritten; it lists the device: \(menuDuring.contains("send --to \(device.id) --file %f"))")
+                      "Dolphin's menu was rewritten; it lists the device: \(menuDuring.contains("send --to \(device.id) %f"))")
         XCTAssertEqual(try session.unreadable() ?? ["no field"], all)
 
         // Readable again: the next read shows what changed meanwhile, and names no list.
@@ -322,6 +322,81 @@ final class LinuxActionsE2E: XCTestCase {
         XCTAssertTrue(session.eventually(30) { session.paste() == automatic })
     }
 
+    /// "Open on <device>" sends a link to be opened there, where it waits as a question. A plain
+    /// link that arrives here says so in its notification, with Open and Copy, and Open on its
+    /// row asks here. No question is answered, so no browser opens.
+    func testOpenThereAsksOnThePeerAndAReceivedLinkOffersOpen() throws {
+        let session = try ActionsSession()
+        try session.start()
+        try session.confirmShortcuts()
+        try session.pairWithCommandLine()
+        let peerName = try XCTUnwrap(session.devices().first?.name)
+        func prompts(peer: Bool) throws -> [FollowPrompt] {
+            try ControlJSON.decoder.decode([FollowPrompt].self, from: session.catflap(["follow", "--pending"], peer: peer))
+        }
+
+        // open-there: only one http(s) link goes.
+        let refused = try session.invoke("open-there", ["url": "two https://a.example https://b.example"])
+        XCTAssertFalse(refused.ok)
+        let link = "https://example.org/catflap-open-test"
+        let sent = try session.invoke("open-there", ["url": link])
+        XCTAssertTrue(sent.ok, sent.error ?? "")
+        XCTAssertEqual(try sent.decode(ActionsResult.self).transfers.map(\.intent), ["open"])
+        var asked: [FollowPrompt] = []
+        XCTAssertTrue(try session.eventually(60) { asked = try prompts(peer: true); return !asked.isEmpty }, session.transferTrail())
+        XCTAssertEqual(asked.map(\.kind), ["open"])
+        XCTAssertEqual(asked.first?.url, link)
+
+        // A link typed into the field offers "Open on <device>"; open-there without a URL sends
+        // it and empties the field, as the button does. Its question takes the first one's place.
+        _ = try session.catflap(["toggle"])
+        XCTAssertTrue(try session.eventually { try session.describe().hasFocus })
+        try session.type("https")
+        try session.input("down " + EvdevKey.shift, "key 39", "up " + EvdevKey.shift)
+        try session.type("//example.org/typed")
+        let typed = "https://example.org/typed"
+        XCTAssertTrue(try session.eventually { try session.describe().field == typed })
+        XCTAssertTrue(try session.describe().controls.contains { $0.role == "button" && $0.label == "Open on \(peerName)" })
+        let fromField = try session.invoke("open-there")
+        XCTAssertTrue(fromField.ok, fromField.error ?? "")
+        XCTAssertTrue(try session.eventually { try session.describe().field.isEmpty })
+        XCTAssertFalse(try session.describe().controls.contains { $0.label.hasPrefix("Open on ") })
+        XCTAssertTrue(try session.eventually(60) { asked = try prompts(peer: true); return asked.first?.url == typed }, session.transferTrail())
+        XCTAssertEqual(asked.count, 1)
+        _ = try session.catflap(["ui", "invoke", "hide"])
+
+        // A plain link from the peer: "Link from", with Open and Copy.
+        let plain = "https://example.org/x"
+        _ = try session.catflap(["send", "--text", plain], peer: true, seconds: 60)
+        var note: [String: Any] = [:]
+        XCTAssertTrue(session.eventually(30) {
+            note = session.notifications().first { $0["title"] as? String == "Link from \(peerName)" } ?? [:]
+            return !note.isEmpty
+        })
+        XCTAssertEqual(note["actions"] as? [String], ["open", "Open", "copy", "Copy"])
+        XCTAssertEqual(note["body"] as? String, plain)
+        XCTAssertTrue(try prompts(peer: false).isEmpty, "a delivered link opened nothing by itself")
+        try session.clickNotification(try XCTUnwrap(note["id"] as? Int), "copy")
+        XCTAssertTrue(session.eventually { session.paste() == plain })
+
+        // Open on its history row asks here.
+        let row = try XCTUnwrap(try session.history().first { $0.direction == "received" && $0.text == plain })
+        XCTAssertTrue(row.openable)
+        let opened = try session.invoke("open", ["id": row.deviceID + "/" + row.id])
+        XCTAssertTrue(opened.ok, opened.error ?? "")
+        var here: [FollowPrompt] = []
+        XCTAssertTrue(try session.eventually { here = try prompts(peer: false); return !here.isEmpty })
+        XCTAssertEqual(here.map(\.kind), ["open"])
+        XCTAssertEqual(here.first?.url, plain)
+
+        // Open on the notification asks again: the new question takes the old one's place.
+        try session.clickNotification(try XCTUnwrap(note["id"] as? Int), "open")
+        XCTAssertTrue(try session.eventually {
+            let again = try prompts(peer: false)
+            return again.count == 1 && again[0].id != here[0].id && again[0].url == plain
+        })
+    }
+
     func testPairingFromThePanelShowsTheDigitsAndUnpairingRemovesTheDevice() throws {
         let session = try ActionsSession()
         try session.start()
@@ -365,7 +440,7 @@ final class LinuxActionsE2E: XCTestCase {
         // Dolphin's menu lists the device by name and sends by id; the file is executable.
         let menu = session.root.appendingPathComponent("share/kio/servicemenus/io.github.yigityazicilar.Catflap.desktop")
         XCTAssertTrue(session.eventually {
-            ((try? String(contentsOf: menu, encoding: .utf8)) ?? "").contains("send --to \(device.id) --file %f")
+            ((try? String(contentsOf: menu, encoding: .utf8)) ?? "").contains("send --to \(device.id) %f")
         })
         let contents = try String(contentsOf: menu, encoding: .utf8)
         XCTAssertTrue(contents.contains("X-KDE-Submenu=Send with Catflap"))
@@ -373,7 +448,7 @@ final class LinuxActionsE2E: XCTestCase {
         XCTAssertTrue(contents.contains("Name=Choose in Catflap…"))
         let mode = try XCTUnwrap(try FileManager.default.attributesOfItem(atPath: menu.path)[.posixPermissions] as? Int)
         XCTAssertEqual(mode & 0o111, 0o111)
-        // A KDE service menu (Type=Service, all/allfiles) is KDE's format, not an application
+        // A KDE service menu (Type=Service, all/all) is KDE's format, not an application
         // entry, so desktop-file-validate does not apply to it; packaging/linux's entry passes it.
 
         // Remove from the panel: the device goes here, and the menu no longer lists it.

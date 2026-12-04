@@ -6,7 +6,7 @@ import Foundation
 
 /// What the panel adds around T10's widgets: pages for pairing and settings beside the list,
 /// the files attached to the next send, actions for the selected row (Copy, Delete, Retry,
-/// Show in folder), and a line that says how the last send went, with Retry and Remove.
+/// Show in folder, Open), and a line that says how the last send went, with Retry and Remove.
 ///
 /// T10's widgets stay as they are. They move, in order, into the first page of a stack that
 /// takes their place in the panel's surface.
@@ -24,6 +24,7 @@ final class PanelExtras: @unchecked Sendable {
     private let deleteButton: OpaquePointer
     private let retryRowButton: OpaquePointer
     private let revealButton: OpaquePointer
+    private let openButton: OpaquePointer
     private let messageBar: OpaquePointer
     private let messageLabel: OpaquePointer
     private let messageRetry: OpaquePointer
@@ -77,7 +78,8 @@ final class PanelExtras: @unchecked Sendable {
         deleteButton = Self.iconButton("user-trash-symbolic", "Delete")
         retryRowButton = Self.iconButton("view-refresh-symbolic", "Retry")
         revealButton = Self.iconButton("folder-open-symbolic", "Show in folder")
-        for button in [copyButton, deleteButton, retryRowButton, revealButton] { gtk_box_append(actionBar.cast(), button.cast()) }
+        openButton = Self.iconButton("web-browser-symbolic", "Open")
+        for button in [copyButton, deleteButton, retryRowButton, revealButton, openButton] { gtk_box_append(actionBar.cast(), button.cast()) }
         gtk_widget_set_halign(actionBar.cast(), GTK_ALIGN_END)
 
         messageBar = opaque(gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6))
@@ -131,7 +133,7 @@ final class PanelExtras: @unchecked Sendable {
     }
 
     private func connect() {
-        for (button, text) in [(copyButton, "Copy"), (deleteButton, "Delete"), (retryRowButton, "Retry"), (revealButton, "Show in folder")] {
+        for (button, text) in [(copyButton, "Copy"), (deleteButton, "Delete"), (retryRowButton, "Retry"), (revealButton, "Show in folder"), (openButton, "Open")] {
             controls.append(PanelView.Control(role: "button", label: text))
             _ = button
         }
@@ -152,6 +154,10 @@ final class PanelExtras: @unchecked Sendable {
         GLib.connect(revealButton, "clicked", Int32(CF_SHAPE_VOID)) { [weak self] _ in
             guard let self, let row = view.selectedRow(), let path = controller.record(for: row)?.path else { return }
             controller.notifier.reveal(path)
+        }
+        GLib.connect(openButton, "clicked", Int32(CF_SHAPE_VOID)) { [weak self] _ in
+            guard let self, let row = view.selectedRow(), let record = controller.record(for: row), record.openable else { return }
+            controller.sender.open(deviceID: record.deviceID, id: record.id)
         }
         GLib.connect(messageRetry, "clicked", Int32(CF_SHAPE_VOID)) { [weak self] _ in
             guard let self, let target = retryTarget else { return }
@@ -278,8 +284,11 @@ final class PanelExtras: @unchecked Sendable {
         gtk_widget_set_sensitive(copyButton.cast(), copyable ? 1 : 0)
         gtk_widget_set_visible(retryRowButton.cast(), record?.canRetry == true ? 1 : 0)
         gtk_widget_set_visible(revealButton.cast(), record?.path != nil ? 1 : 0)
+        // A received text that is exactly one http(s) link.
+        gtk_widget_set_visible(openButton.cast(), record?.openable == true ? 1 : 0)
         if let row {
             cf_accessible_label(copyButton.cast(), "Copy \(row.title)")
+            cf_accessible_label(openButton.cast(), "Open \(row.title)")
             cf_accessible_label(deleteButton.cast(), "Delete \(row.title)")
         }
     }

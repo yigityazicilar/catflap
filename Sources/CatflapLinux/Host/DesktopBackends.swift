@@ -37,18 +37,18 @@ struct DesktopBackends: @unchecked Sendable {
     let sendShortcut: any ShortcutBackend
     let clipboard: any ClipboardBackend
 
-    static func layerShell() -> DesktopBackends {
+    static func layerShell(clipboard: ClipboardWriter) -> DesktopBackends {
         DesktopBackends(host: LayerShellHost(), shortcut: GlobalShortcut(),
-                        sendShortcut: SendClipboardShortcut(), clipboard: ClipboardWriter())
+                        sendShortcut: SendClipboardShortcut(), clipboard: clipboard)
     }
 
     /// The X11 tier: a GTK window placed through Xlib, key grabs on the root window, and GDK's
     /// own clipboard for Copy, which works on X11 as on Wayland.
-    static func x11() -> DesktopBackends? {
+    static func x11(clipboard: ClipboardWriter) -> DesktopBackends? {
         guard X11Host.isSupported, let connection = X11Connection.open() else { return nil }
         let host = X11Host(connection: connection), hotkey = X11Shortcut.panel(connection), send = X11Shortcut.send(connection)
         host.shortcuts = [hotkey, send]
-        return DesktopBackends(host: host, shortcut: hotkey, sendShortcut: send, clipboard: ClipboardWriter())
+        return DesktopBackends(host: host, shortcut: hotkey, sendShortcut: send, clipboard: clipboard)
     }
 
     /// The backends for this session, chosen once at start on the GTK thread from the display
@@ -56,11 +56,11 @@ struct DesktopBackends: @unchecked Sendable {
     /// an X server, else none, and the agent goes on without a panel. GDK opens only the
     /// session's own display (`DesktopSession.gdkBackends`), so under Wayland X11 is never
     /// chosen. Another desktop adds its backend here.
-    static func select() -> DesktopBackends? {
+    static func select(clipboard: ClipboardWriter) -> DesktopBackends? {
         // gtk4-layer-shell asks for a Wayland display and complains on any other, so an X11
         // display goes straight to the X11 tier.
-        if !X11Connection.gdkIsX11 && LayerShellHost.isSupported { return layerShell() }
-        return x11()
+        if !X11Connection.gdkIsX11 && LayerShellHost.isSupported { return layerShell(clipboard: clipboard) }
+        return x11(clipboard: clipboard)
     }
 
     /// What watches the clipboard: XFixes in an X11 session, Wayland data-control otherwise
@@ -88,6 +88,8 @@ protocol ShortcutBackend: AnyObject {
 }
 
 protocol ClipboardBackend: AnyObject {
+    func reserveCopy() -> FollowEffectLease
+    @discardableResult func set(text: String, secret: Bool, lease: FollowEffectLease) -> Bool
     func set(text: String, secret: Bool)
     func set(files: [String])
     func set(_ item: ClipboardItem)

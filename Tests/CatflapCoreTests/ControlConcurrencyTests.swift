@@ -88,7 +88,10 @@ extension ControlTests {
     @Test func testSilentClientDoesNotDelayOthers() async throws {
         let paths = try storeTestPaths()
         defer { removeStoreTestPaths(paths) }
-        let server = try ControlServer(paths: paths, lock: AgentLock(paths: paths))
+        // Silent connections are given 30 s rather than 5 s to send a request: admitting 32 of
+        // them one by one took longer than 5 s on a loaded CI runner, and the first ones timed
+        // out before the last was held.
+        let server = try ControlServer(paths: paths, lock: AgentLock(paths: paths), byteBudget: ControlServer.defaultByteBudget, requestWait: .seconds(30))
         defer { server.stop() }
         let runtime = try AgentRuntime(paths: paths)
         try await runtime.start()
@@ -96,10 +99,10 @@ extension ControlTests {
         var silent: [Int32] = []
         defer { silent.forEach { close($0) } }
         // A server that served one connection at a time would answer the status request only
-        // after giving up on the silent connection, which it does 5 s after it opened, by
+        // after giving up on the silent connection, which it does 30 s after it opened, by
         // writing a reply and closing it. So when the reply arrives, the silent connection
         // must still be open with nothing written to it. That is an order of events, not a
-        // time limit: a slow runner cannot fail it, and one that pauses for more than 5 s
+        // time limit: a slow runner cannot fail it, and one that pauses for more than 30 s
         // inside an attempt gets two more.
         var overlapped = false
         for _ in 1...3 where !overlapped {
@@ -124,7 +127,7 @@ extension ControlTests {
         let refusal = try onlyFrameBeforeClose(extra)
         #expect(refusal?.ok == false && refusal?.error == ControlServer.crowded, "the 33rd connection got: \(refusal?.error ?? "not one frame then the end")")
         #expect(server.activeConnections == 32, "a slot was let go before the refusal came")
-        // Stopping must interrupt the silent connections, not wait out their 5 s: an
+        // Stopping must interrupt the silent connections, not wait out their 30 s: an
         // interrupted one is closed with nothing written to it, while one that ran out of time
         // gets a reply first. The newest one opened moments before the stop.
         server.stop(); await task.value

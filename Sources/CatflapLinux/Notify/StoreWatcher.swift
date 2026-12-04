@@ -111,7 +111,7 @@ final class StoreWatcher: @unchecked Sendable {
             if row.direction == "received", row.status == "ok" {
                 controller.tray.set(.arrived)
                 controller.notifier.arrived(row, from: name)
-                if row.kind == "text" && controller.settings.receivedTextToClipboard { controller.sender.copy(row) }
+                if row.intent != "follow" && row.intent != "open" && row.kind == "text" && controller.settings.receivedTextToClipboard { controller.sender.copy(row) }
             } else if row.direction == "sent", row.status == "ok", before == "sending" {
                 if !visible { controller.tray.set(.arrived) }
             } else if row.direction == "sent", row.canRetry {

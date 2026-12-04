@@ -132,7 +132,7 @@ final class PanelController: @unchecked Sendable {
 
     /// Starts the panel if this session has a Wayland display and a desktop that
     /// `DesktopBackends.select` can serve. Nil otherwise; the agent then goes on without a panel.
-    static func start(on runtime: AgentRuntime) async -> PanelController? {
+    static func start(on runtime: AgentRuntime, loop: GtkLoop, clipboard: ClipboardWriter) async -> PanelController? {
         let environment = ProcessInfo.processInfo.environment
         // Only the display the agent was given: without one there is no desktop to show on.
         guard DesktopSession.hasPanelDisplay(environment), environment["CATFLAP_PANEL"] != "off" else {
@@ -141,15 +141,8 @@ final class PanelController: @unchecked Sendable {
         // The panel is one small surface in an agent that runs all day: software rendering
         // keeps a GPU context out of the process. A renderer the person chose still wins.
         setenv("GSK_RENDERER", "cairo", 0)
-        guard let loop = await GtkLoop.start() else { return nil }
-        if Task.isCancelled {
-            await loop.stop()
-            return nil
-        }
-        guard let backends = await loop.perform({ DesktopBackends.select() }) else {
-            await loop.stop()
-            return nil
-        }
+        guard !Task.isCancelled else { return nil }
+        guard let backends = await loop.perform({ DesktopBackends.select(clipboard: clipboard) }) ?? nil else { return nil }
         let directory = await runtime.store.paths.directory
         let settings = await PanelSettings.load(from: runtime.store)
         let app = PanelController(runtime: runtime, loop: loop, backends: backends, dataDirectory: directory)
@@ -177,11 +170,11 @@ final class PanelController: @unchecked Sendable {
             tray.stop()
             notifier.stop()
             pairing.stop()
-            gtk_window_destroy(view.window.cast())
             return tasks + sender.tasks
-        }
+        } ?? []
         for task in pending { task.cancel() }
-        await loop.stop()
+        for task in pending { await task.value }
+        await loop.perform { [self] in gtk_window_destroy(view.window.cast()) }
     }
 
     // MARK: Building, on the GTK thread
@@ -470,7 +463,8 @@ final class PanelController: @unchecked Sendable {
                 await loop.perform { [weak self] in self?.view.setConnection("") }
                 return
             }
-            let target = await loop.perform { [weak self] in self?.view.selectedDevice?.id } ?? devices[0].id
+            guard let selected = await loop.perform({ [weak self] in self?.view.selectedDevice?.id }) else { return }
+            let target = selected ?? devices[0].id
             let name = devices.first { $0.id == target }?.name ?? devices[0].name
             await loop.perform { [weak self] in self?.view.setConnection("Checking \(name)…") }
             var status = await pairing.startCheck(deviceID: target)
@@ -553,9 +547,10 @@ final class PanelController: @unchecked Sendable {
             return await reply { self.drop(files) }
         case "configure-shortcut":
             let opened = await loop.perform { self.shortcut.configure() }
-            return opened ? await reply {} : ControlResponse(failure: "This desktop has no dialog for changing the shortcut.", exitCode: 64)
+            return opened == true ? await reply {} : ControlResponse(failure: "This desktop has no dialog for changing the shortcut.", exitCode: 64)
         case "describe":
-            return (try? ControlResponse(value: await loop.perform { self.describe() })) ?? ControlResponse(error: .storage)
+            guard let value = await loop.perform({ self.describe() }) else { return ControlResponse(failure: "Desktop closed.") }
+            return (try? ControlResponse(value: value)) ?? ControlResponse(error: .storage)
         default:
             return await PanelActionArguments.invoke(action, request.arguments, on: self)
         }
@@ -567,7 +562,7 @@ final class PanelController: @unchecked Sendable {
     /// panel it opened has the keyboard, or after two seconds with whatever state it is in.
     private func showPanel() async -> ControlResponse {
         await withCheckedContinuation { (done: CheckedContinuation<Void, Never>) in
-            GLib.idle { [self] in
+            if !loop.enqueue({ [self] in
                 let before = machine.mode
                 ensureFocused()
                 guard before != .focused, machine.mode == .focused, !stopped,
@@ -581,16 +576,17 @@ final class PanelController: @unchecked Sendable {
                     self?.keyboardWaiters.removeAll { $0.id == id }
                     finish()
                 }
-            }
+            }) { done.resume() }
         }
-        return (try? ControlResponse(value: await loop.perform { self.state() })) ?? ControlResponse(error: .storage)
+        guard let value = await loop.perform({ self.state() }) else { return ControlResponse(failure: "Desktop closed.") }
+        return (try? ControlResponse(value: value)) ?? ControlResponse(error: .storage)
     }
 
     /// Runs `body` on the GTK thread, then answers with the UI state. With `mode`, answers once
     /// the panel reaches it, or after two seconds with whatever state it is in.
     func reply(waitingFor mode: PanelMode? = nil, _ body: @escaping @Sendable () -> Void) async -> ControlResponse {
         await withCheckedContinuation { (done: CheckedContinuation<Void, Never>) in
-            GLib.idle { [self] in
+            if !loop.enqueue({ [self] in
                 body()
                 guard let mode, machine.mode != mode, !stopped else { return done.resume() }
                 nextWaiter += 1
@@ -602,9 +598,10 @@ final class PanelController: @unchecked Sendable {
                     self?.waiters.removeAll { $0.id == id }
                     finish()
                 }
-            }
+            }) { done.resume() }
         }
-        return (try? ControlResponse(value: await loop.perform { self.state() })) ?? ControlResponse(error: .storage)
+        guard let value = await loop.perform({ self.state() }) else { return ControlResponse(failure: "Desktop closed.") }
+        return (try? ControlResponse(value: value)) ?? ControlResponse(error: .storage)
     }
 
     /// Shows the panel again, focused, after the system file picker closes.
@@ -643,6 +640,22 @@ extension PanelController: PanelActions {
                 guard let self, !stopped else { return }
                 switch outcome {
                 case .success(let paired): sender.send(payload, to: paired, keep: keep)
+                case .failure(let refusal): extras.setMessage(refusal.message)
+                }
+            }
+        })
+    }
+
+    /// "Open on <device>", checked against the agent's own list of paired devices as a send is.
+    func openThere(_ url: URL, on device: PanelDevice, keep: Bool) {
+        let runtime = runtime, loop = loop
+        track(Task { [weak self] in
+            let outcome = await PanelActionArguments.target(device.id, runtime: runtime, selected: device,
+                                                             missing: "No paired device has that id.")
+            await loop.perform { [weak self] in
+                guard let self, !stopped else { return }
+                switch outcome {
+                case .success(let paired): sender.openThere(url, on: paired, keep: keep, clearingField: true)
                 case .failure(let refusal): extras.setMessage(refusal.message)
                 }
             }

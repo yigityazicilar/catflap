@@ -34,6 +34,7 @@ struct MacActionState: Codable, Sendable {
     var pickerOpen: Bool
     var settingsOpen: Bool
     var pairingOpen: Bool
+    var setupOpen: Bool
     var pairing: MacPairingState
     var settings: MacSettings
     var sendShortcut: String
@@ -45,6 +46,7 @@ struct MacActionState: Codable, Sendable {
     enum CodingKeys: String, CodingKey {
         case wired, paused, pairing, settings, notifications
         case dontKeep = "dont_keep", pickerOpen = "picker_open", settingsOpen = "settings_open", pairingOpen = "pairing_open"
+        case setupOpen = "setup_open"
         case sendShortcut = "send_shortcut", sendShortcutKeys = "send_shortcut_keys", panelShortcutKeys = "panel_shortcut_keys"
         case notificationDelivery = "notification_delivery", lastMessage = "last_message"
     }
@@ -125,6 +127,7 @@ extension PanelActions {
         let state = MacActionState(
             wired: wired, dontKeep: dontKeep, paused: paused, pickerOpen: picker.isOpen,
             settingsOpen: settingsWindow?.isOpen ?? false, pairingOpen: pairingWindow?.isOpen ?? false,
+            setupOpen: setupWindow?.isOpen ?? false,
             pairing: MacPairingState(state: status.state.rawValue, role: status.role?.rawValue, digits: status.digits,
                                      peerName: status.peerName, hasCode: status.code != nil, error: status.error ?? pairing.message),
             settings: current, sendShortcut: sendShortcut.state, sendShortcutKeys: sendShortcut.keys,
@@ -285,6 +288,25 @@ extension PanelActions {
             if let refusal = await reveal(rowID: id) { return refuse(refusal) }
             return await answer(action)
 
+        case "open":
+            guard let id = arguments["id"] else { return ControlResponse(failure: "Name the received link to open.", exitCode: 64) }
+            if let refusal = await open(rowID: id) { return refuse(refusal) }
+            return await answer(action)
+
+        case "open-there":
+            let text = arguments["url"] ?? fieldText
+            guard let url = LinkNormalizer.normalize(text.trimmingCharacters(in: .whitespacesAndNewlines)) else {
+                return refuse(ActionRefusal(message: "Only one http or https link can be opened on another device."))
+            }
+            let device: DeviceSummary
+            switch await resolveDevice(arguments["device"] ?? arguments["device_id"], missing: "No paired device. Pair one first.") {
+            case .success(let found): device = found
+            case .failure(let refusal): return refuse(refusal)
+            }
+            let outcome = await openThere(url, on: device.id, keep: keep())
+            if case .success = outcome, arguments["url"] == nil { controller.viewFilterChanged("") }
+            return await answer(action, outcome)
+
         case "dont-keep":
             setDontKeep(MacSettings.on(arguments["value"] ?? "on"))
             return await answer(action)
@@ -321,6 +343,14 @@ extension PanelActions {
 
         case "settings-close":
             settingsWindow?.close()
+            return await answer(action)
+
+        case "setup":
+            showSetup()
+            return await answer(action)
+
+        case "setup-close":
+            setupWindow?.close()
             return await answer(action)
 
         case "set":

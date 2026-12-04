@@ -82,6 +82,10 @@ done <<< "$rpaths"
 # The library's install name is @rpath/libtailcat.dylib; find it inside the bundle.
 install_name_tool -add_rpath "@executable_path/../Frameworks" "$executable"
 sed -e "s/@IDENTIFIER@/$identifier/" -e "s/@VERSION@/$version/" "$root/packaging/macos/Info.plist" > "$app/Contents/Info.plist"
+# The app icon, rendered from the one canonical artwork by scripts/render-mac-icon.py.
+[[ -s "$root/packaging/macos/Catflap.icns" ]] || { echo "bundle.sh: packaging/macos/Catflap.icns is missing" >&2; exit 1; }
+cp "$root/packaging/macos/Catflap.icns" "$app/Contents/Resources/Catflap.icns"
+cp "$root/LICENSE" "$app/Contents/Resources/LICENSE"
 plutil -lint -s "$app/Contents/Info.plist"
 # Start at login: the launch agent SMAppService registers when the person switches it on.
 mkdir -p "$app/Contents/Library/LaunchAgents"
@@ -93,12 +97,18 @@ identity="${CATFLAP_SIGN_IDENTITY:-}"
 if [[ -z "$identity" ]]; then
     echo "warning: CATFLAP_SIGN_IDENTITY is not set; signing ad hoc. Keychain access will not survive the next rebuild." >&2
     identity="-"
+    # Ad hoc: no secure timestamp exists to ask for.
+    options=(--timestamp=none)
+else
+    # A Developer ID build is notarized, which needs the hardened runtime and a secure
+    # timestamp on every signature.
+    options=(--timestamp --options runtime)
 fi
 # Inside out: the libraries first, then the app, which signs its executable under the app's
 # identifier.
 for library in "$app/Contents/Frameworks/"*.dylib; do
-    codesign --force --timestamp=none --sign "$identity" "$library"
+    codesign --force "${options[@]}" --sign "$identity" "$library"
 done
-codesign --force --timestamp=none --sign "$identity" --identifier "$identifier" "$app"
+codesign --force "${options[@]}" --sign "$identity" --identifier "$identifier" "$app"
 codesign --verify --strict --deep "$app"
 echo "$app"

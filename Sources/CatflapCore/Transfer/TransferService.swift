@@ -152,6 +152,13 @@ public actor TransferService {
     var results: [String: TransferRecord] = [:]
     var ephemeral: [String: (Date, String)] = [:]
     var ephemeralImages: [String: (Date, Data, String)] = [:]
+    // Inert fixture seams. No retained task history or changed expiry in production.
+    private var memoryTaskCaptureForTesting: (@Sendable (Task<Void, Never>) -> Void)?
+    private var memorySleeperForTesting: (any TransferSleeper)?
+    func setMemoryTaskCaptureForTesting(_ capture: (@Sendable (Task<Void, Never>) -> Void)?,
+                                        sleeper: (any TransferSleeper)? = nil) {
+        memoryTaskCaptureForTesting = capture; memorySleeperForTesting = sleeper
+    }
     var inboxes: [String: TransferInbox] = [:]
     /// Receives under way, by device and id: what they show while running.
     var receiving: [String: TransferRecord] = [:]
@@ -161,6 +168,8 @@ public actor TransferService {
     var wake: AsyncStream<Void>.Continuation?
     var schedulerTask: Task<Void, Never>?
     var sweepTask: Task<Void, Never>?
+    var receivedHandler: (@Sendable (String, String, ClipboardContent, Bool, String) async -> Void)?
+    public func setReceivedHandler(_ handler: (@Sendable (String, String, ClipboardContent, Bool, String) async -> Void)?) { receivedHandler = handler }
     var eventHandler: (@Sendable (TransferEvent) async -> Void)?
     nonisolated var outbox: URL { history.store.paths.directory.appendingPathComponent("outbox") }
     public var freeBytesOverride: Int64?
@@ -238,18 +247,32 @@ public actor TransferService {
     func rememberText(_ text: String, key: String) {
         let created = Date()
         ephemeral[key] = (created, text)
-        Task { [weak self] in
-            do { try await Task.sleep(for: .seconds(600)) } catch { return }
+        let testSleeper = memorySleeperForTesting
+        let task = Task { [weak self] in
+            if let testSleeper {
+                await testSleeper.sleep(seconds: 600)
+                guard !Task.isCancelled else { return }
+            } else {
+                do { try await Task.sleep(for: .seconds(600)) } catch { return }
+            }
             await self?.forgetMemory(key: key, created: created)
         }
+        memoryTaskCaptureForTesting?(task)
     }
     func rememberImage(_ data: Data, mime: String, key: String) {
         let created = Date()
         ephemeralImages[key] = (created, data, mime)
-        Task { [weak self] in
-            do { try await Task.sleep(for: .seconds(600)) } catch { return }
+        let testSleeper = memorySleeperForTesting
+        let task = Task { [weak self] in
+            if let testSleeper {
+                await testSleeper.sleep(seconds: 600)
+                guard !Task.isCancelled else { return }
+            } else {
+                do { try await Task.sleep(for: .seconds(600)) } catch { return }
+            }
             await self?.forgetMemory(key: key, created: created)
         }
+        memoryTaskCaptureForTesting?(task)
     }
     private func forgetMemory(key: String, created: Date) {
         if ephemeral[key]?.0 == created { ephemeral[key] = nil }
@@ -266,21 +289,33 @@ public actor TransferService {
             if row.status == "waiting", let stored = try await history.record(deviceID: deviceID, id: id) {
                 var merged = row; merged.waiting = stored.waiting; return merged
             }
-            return row
+            return try await withOpenable(row)
         }
         if let row = receiving[key] { return row }
-        return try await history.record(deviceID: deviceID, id: id)
+        guard let row = try await history.record(deviceID: deviceID, id: id) else { return nil }
+        return try await withOpenable(row)
     }
     public func list(_ query: TransferQuery) async throws -> TransferPage {
         let page = try await history.page(query)
         // Rows under way carry their progress and phase from memory.
-        let items = page.items.map { row -> TransferRecord in
+        var items: [TransferRecord] = []
+        for row in page.items {
             let key = row.deviceID + "/" + row.id
-            guard var live = results[key] ?? receiving[key], live.status == row.status else { return row }
-            live.waiting = row.waiting
-            return live.listed
+            var selected = row
+            if var live = results[key] ?? receiving[key], live.status == row.status {
+                live.waiting = row.waiting; selected = live
+            }
+            items.append(try await withOpenable(selected).listed)
         }
         return TransferPage(items: items, nextBefore: page.nextBefore)
+    }
+
+    private func withOpenable(_ record: TransferRecord) async throws -> TransferRecord {
+        var row = record
+        if row.direction == "received", row.kind == "text", row.status == "ok" {
+            row.linkOpenable = try await copyText(deviceID: row.deviceID, id: row.id).flatMap(LinkNormalizer.normalize) != nil
+        }
+        return row
     }
 
     // MARK: Cancelling

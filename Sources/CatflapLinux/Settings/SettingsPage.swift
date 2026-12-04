@@ -217,6 +217,49 @@ final class SettingsPage: @unchecked Sendable {
             }
             adw_preferences_group_add(devicesGroup.cast(), row.cast())
             deviceRows.append(row)
+            let followRow = Self.actionRow("Clipboard from " + device.name, "Loading permission…")
+            for (title, permission) in [("Allow", "allowed"), ("Block", "refused"), ("Ask again", "unset")] {
+                let button = Self.suffixButton(followRow, title, title + " clipboard follow from " + device.name)
+                GLib.connect(button, "clicked", Int32(CF_SHAPE_VOID)) { [weak self] _ in
+                    self?.followAction("follow.permission", ["device_id": device.id, "permission": permission], row: followRow)
+                }
+            }
+            let links = Self.actionRow("Links from " + device.name, "Loading link policy…")
+            for (title, policy) in [("Ask", "ask"), ("Always", "always")] {
+                let button = Self.suffixButton(links, title, title + " before opening HTTP(S) links from " + device.name)
+                GLib.connect(button, "clicked", Int32(CF_SHAPE_VOID)) { [weak self] _ in
+                    self?.followAction("links.policy", ["device_id": device.id, "policy": policy], row: links)
+                }
+            }
+            let target = Self.actionRow("Follow my copies to " + device.name, "One outgoing device at a time")
+            for (title, arguments) in [("Follow", ["device_id": device.id]), ("Off", ["off": "true"])] {
+                let button = Self.suffixButton(target, title, title + " outgoing clipboard follow")
+                GLib.connect(button, "clicked", Int32(CF_SHAPE_VOID)) { [weak self] _ in
+                    self?.followAction("follow.set", arguments, row: target)
+                }
+            }
+            for extra in [followRow, links, target] {
+                adw_preferences_group_add(devicesGroup.cast(), extra.cast()); deviceRows.append(extra)
+            }
+            followAction("follow.permission", ["device_id": device.id], row: followRow)
+            followAction("links.policy", ["device_id": device.id], row: links)
         }
+    }
+    private func followAction(_ command: String, _ arguments: [String: String], row: OpaquePointer) {
+        let runtime = controller.runtime, loop = controller.loop
+        let address = UInt(bitPattern: row)
+        controller.track(Task { [weak self] in
+            let response = await runtime.handle(ControlRequest(command, arguments: arguments))
+            let settings = try? response.decode(FollowSettings.self)
+            await loop.perform { [weak self] in
+                guard let self, !controller.stopped, let row = OpaquePointer(bitPattern: address), deviceRows.contains(row) else { return }
+                let text: String
+                if !response.ok { text = "Could not update this choice." }
+                else if command == "links.policy" { text = "Open links: " + (settings?.openPolicy?.rawValue ?? "ask") }
+                else if command == "follow.set" { text = settings?.target == nil ? "Outgoing follow is off" : "Outgoing follow is on" }
+                else { text = "Clipboard permission: " + (settings?.permission?.rawValue ?? "unset") }
+                adw_action_row_set_subtitle(row.cast(), text)
+            }
+        })
     }
 }

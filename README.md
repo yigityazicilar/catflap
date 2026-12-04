@@ -38,6 +38,10 @@ that source and for Go and Swift dependencies. Repeated builds reuse the native
 library when its build fingerprint is unchanged. No library-path environment
 variable is needed when running in this checkout.
 
+## Relay independence
+
+The development CLI supports self-hosting, [moving existing pairs without re-pairing](docs/relay-migration.md), and [first-time pairing on a registered-key relay](docs/managed-pairing.md). See the [relay roadmap and offline recovery procedure](docs/decisions/relay-independence.md) for the remaining release checks. No paid service is live.
+
 ## License
 
 Catflap is [BSD-3-Clause](LICENSE). The copied tailcat header retains its upstream

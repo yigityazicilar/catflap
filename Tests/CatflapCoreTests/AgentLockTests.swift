@@ -28,7 +28,7 @@ private func catflapExecutable() throws -> URL {
 
 /// Runs `catflap` with `arguments` and returns its exit status and standard error, waiting for
 /// its end through the termination handler.
-private func runCatflap(_ arguments: [String]) async throws -> (status: Int32, error: String) {
+func runCatflap(_ arguments: [String]) async throws -> (status: Int32, error: String) {
     let child = Process()
     child.executableURL = try catflapExecutable()
     child.arguments = arguments
@@ -49,7 +49,41 @@ private func runCatflap(_ arguments: [String]) async throws -> (status: Int32, e
     return (status, text)
 }
 
+private final class ThreadResult<T>: @unchecked Sendable { let value: T; init(_ value: T) { self.value = value } }
+
+/// Runs blocking work on a thread of its own instead of the shared concurrency pool.
+private func onOwnThread<T>(_ body: @escaping @Sendable () throws -> T) async throws -> T {
+    let box: ThreadResult<T> = try await withCheckedThrowingContinuation { continuation in
+        Thread.detachNewThread { continuation.resume(with: Result { ThreadResult(try body()) }) }
+    }
+    return box.value
+}
+
 struct AgentLockTests {
+    /// An offline command rides out a lock let go of moments later (as by a child between fork
+    /// and exec), but still refuses one held past its settle time.
+    @Test func testSettleWaitsOutABriefHolderButNotALongOne() async throws {
+        final class Holder: @unchecked Sendable {
+            private let guardLock = NSLock()
+            private var held: AgentLock?
+            init(_ lock: AgentLock) { held = lock }
+            func drop() { guardLock.withLock { held = nil } }
+        }
+        let paths = try storeTestPaths(); defer { removeStoreTestPaths(paths) }
+        let holder = Holder(try AgentLock(paths: paths))
+        #expect(throws: AgentError.alreadyRunning) { _ = try AgentLock(paths: paths) }
+        // The settle wait blocks its thread, and the release must not need a pool thread that a
+        // busy runner may not have free: both run on threads of their own.
+        Thread.detachNewThread { Thread.sleep(forTimeInterval: 0.3); holder.drop() }
+        let settled = try await onOwnThread { try AgentLock(paths: paths, settle: .seconds(5)) }
+        let started = ContinuousClock.now
+        await #expect(throws: AgentError.alreadyRunning) {
+            _ = try await onOwnThread { try AgentLock(paths: paths, settle: .milliseconds(100)) }
+        }
+        #expect(started.duration(to: .now) >= .milliseconds(100))
+        withExtendedLifetime(settled) {}
+    }
+
     /// The audit reads every file in the data folder, the lock file among them, inside the
     /// agent. The folder must stay locked against another process afterwards: a lock that this
     /// process dropped on closing any descriptor of the file would let a second agent start.

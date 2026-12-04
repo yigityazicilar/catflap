@@ -2,8 +2,9 @@ import CGtk
 import CatflapCore
 import Foundation
 
-/// The panel's actions on the agent: send what Return or the send button names, copy, delete,
-/// retry, remove a device, and send the newest copy for the send-clipboard shortcut. Every
+/// The panel's actions on the agent: send what Return or the send button names, send a link to
+/// be opened on the other device, open a received link here, copy, delete, retry, remove a
+/// device, and send the newest copy for the send-clipboard shortcut. Every
 /// send goes through the agent's own control commands, as the command line's do.
 // Touched only on the GTK thread, like the panel itself.
 final class Sender: @unchecked Sendable {
@@ -75,10 +76,12 @@ final class Sender: @unchecked Sendable {
                 // A send cut short leaves the files it did not reach attached.
                 guard !Task.isCancelled else { outcomes.append(.init(file: file, status: .unstarted)); continue }
                 let response = await runtime.handle(request)
-                if response.ok, let row = try? response.decode(TransferRecord.self) {
+                // `send` answers with the row; `transfers.send`, to one device, with a batch of one.
+                let batch = response.ok ? try? response.decode(TransferBatch.self) : nil
+                if response.ok, let row = (try? response.decode(TransferRecord.self)) ?? batch?.transfers.first {
                     outcomes.append(.init(file: file, status: .started, row: row))
                 } else {
-                    outcomes.append(.init(file: file, status: .refused, error: response.error ?? "Not sent."))
+                    outcomes.append(.init(file: file, status: .refused, error: batch?.refused.first?.error ?? response.error ?? "Not sent."))
                 }
             }
             let batch = SendBatch(outcomes: outcomes, device: device.name)
@@ -128,7 +131,9 @@ final class Sender: @unchecked Sendable {
         let notStarted = batch.notStarted.map { " " + $0 } ?? ""
         guard let failed = rows.first(where: { $0.status != "ok" }) else {
             if notStarted.isEmpty {
-                controller.extras.setMessage(rows.count == 1 ? "Sent to \(device.name)." : "Sent \(rows.count) items to \(device.name).")
+                let opening = rows.count == 1 && rows[0].intent == "open"
+                controller.extras.setMessage(opening ? "Sent to open on \(device.name)."
+                    : rows.count == 1 ? "Sent to \(device.name)." : "Sent \(rows.count) items to \(device.name).")
                 controller.tray.set(.arrived)
             } else {
                 controller.extras.setMessage("Sent \(batch.startedNames.joined(separator: ", ")) to \(device.name)." + notStarted)
@@ -146,6 +151,40 @@ final class Sender: @unchecked Sendable {
         } else {
             controller.extras.setMessage(reason + notStarted, retry: failed.canRetry ? (failed.deviceID, failed.id) : nil)
         }
+    }
+
+    /// "Open on <device>": the link goes to that device to be opened there, which asks first
+    /// unless its person chose to open this device's links without asking. With
+    /// `clearingField`, the field is emptied once the send is under way, as after a send.
+    @discardableResult
+    func openThere(_ url: URL, on device: PanelDevice, keep: Bool, clearingField: Bool,
+                   started: (@Sendable (SendBatch) -> Void)? = nil) -> Bool {
+        guard let link = LinkNormalizer.normalize(url.absoluteString)?.absoluteString else {
+            controller.extras.setMessage(Self.notOneLink)
+            started?(SendBatch(outcomes: [], refusal: Self.notOneLink))
+            return false
+        }
+        let request = ControlRequest("transfers.send", arguments: [
+            "device_ids": device.id, "text": link, "intent": "open", "keep": keep ? "true" : "false", "wait": "false"])
+        return start([request], to: device, clearing: clearingField ? .text(link) : nil, started: started)
+    }
+
+    static let notOneLink = "Only one http or https link can be opened on another device."
+
+    /// Open on a received link: asks first on this device unless its sender's links open
+    /// without asking. The question, or the browser, comes from Follow's desktop side.
+    /// `done` gets nil once asked, else the sentence that says why not.
+    func open(deviceID: String, id: String, done: (@Sendable (String?) -> Void)? = nil) {
+        let runtime = runtime, loop = controller.loop
+        track(Task { [weak self] in
+            let response = await runtime.handle(ControlRequest("open", arguments: ["device_id": deviceID, "id": id]))
+            let refusal = response.ok ? nil : response.error ?? "That link cannot be opened."
+            await loop.perform { [weak self] in
+                guard let self else { return }
+                controller.extras.setMessage(refusal ?? "Opening the link.")
+            }
+            done?(refusal)
+        })
     }
 
     func retry(deviceID: String, id: String) {
@@ -181,6 +220,7 @@ final class Sender: @unchecked Sendable {
         }
         let runtime = runtime, loop = controller.loop
         let deviceID = record.deviceID, id = record.id, keep = record.keep
+        let lease = controller.clipboard.reserveCopy()
         track(Task { [weak self] in
             let text = try? await runtime.service(TransferService.self)?.copyText(deviceID: deviceID, id: id)
             await loop.perform { [weak self] in
@@ -190,9 +230,9 @@ final class Sender: @unchecked Sendable {
                     done?(false)
                     return
                 }
-                controller.clipboard.set(text: text, secret: !keep)
-                controller.extras.setMessage("Copied.")
-                done?(true)
+                let committed = controller.clipboard.set(text: text, secret: !keep, lease: lease)
+                controller.extras.setMessage(committed ? "Copied." : "Copy was superseded or could not be completed.")
+                done?(committed)
             }
         })
     }

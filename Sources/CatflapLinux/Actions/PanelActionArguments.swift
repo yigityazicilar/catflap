@@ -34,6 +34,8 @@ struct ActionResult: Codable, Sendable {
 /// - `copy [id]`, `delete [id]`: a row by id (`<device>/<id>` for history), else the selected
 ///   row, else (copy) the newest history row.
 /// - `retry id device`, `remove device`.
+/// - `open id`: Open on a received link, by its history row id (`<device>/<id>`).
+/// - `open-there [url] [device] [keep]`: "Open on <device>" for `url`, or the link in the field.
 /// - `dont-keep on|off`, `pair`, `pair-start`, `pair-join [code]`, `pair-copy-code`,
 ///   `pair-confirm`, `pair-decline`, `settings`, `set key value`.
 enum PanelActionArguments {
@@ -48,7 +50,7 @@ enum PanelActionArguments {
             return await send(action, arguments, panel)
         case "send-latest":
             let outcome = await withCheckedContinuation { (done: CheckedContinuation<Result<[TransferRecord], SendRefusal>, Never>) in
-                GLib.idle { panel.sender.sendLatestCopy { done.resume(returning: $0) } }
+                if !panel.loop.enqueue({ panel.sender.sendLatestCopy { done.resume(returning: $0) } }) { done.resume(returning: .failure(SendRefusal(message: "Desktop closed."))) }
             }
             return await respond(action, outcome.map { rows in
                 SendBatch(outcomes: rows.map { SendBatch.Outcome(file: nil, status: .started, row: $0) }, refusal: nil)
@@ -67,16 +69,16 @@ enum PanelActionArguments {
             if let records = await PanelController.request([TransferRecord].self, "history", panel.runtime) {
                 await panel.loop.perform { panel.records = records }
             }
-            guard let row = await panel.loop.perform({ row(arguments["id"], panel, newestHistory: true) }) else {
+            guard let row = await panel.loop.perform({ row(arguments["id"], panel, newestHistory: true) }) ?? nil else {
                 return ControlResponse(failure: "Nothing to copy.")
             }
             let copied = await withCheckedContinuation { (done: CheckedContinuation<Bool, Never>) in
-                GLib.idle { panel.sender.copy(row) { done.resume(returning: $0) } }
+                if !panel.loop.enqueue({ panel.sender.copy(row) { done.resume(returning: $0) } }) { done.resume(returning: false) }
             }
-            guard copied else { return ControlResponse(failure: await panel.loop.perform { panel.extras.message }) }
+            guard copied else { return ControlResponse(failure: await panel.loop.perform { panel.extras.message } ?? "Desktop closed.") }
             return await result(action, panel, copied: row.id) {}
         case "delete":
-            guard let row = await panel.loop.perform({ row(arguments["id"], panel, newestHistory: false) }) else {
+            guard let row = await panel.loop.perform({ row(arguments["id"], panel, newestHistory: false) }) ?? nil else {
                 return ControlResponse(failure: "Select a row to delete.")
             }
             return await result(action, panel) { panel.sender.delete(row) }
@@ -85,15 +87,27 @@ enum PanelActionArguments {
                 return ControlResponse(failure: "Name the transfer id and its device.", exitCode: 64)
             }
             return await result(action, panel) { panel.sender.retry(deviceID: device, id: id) }
+        case "open":
+            guard let rowID = arguments["id"], let slash = rowID.firstIndex(of: "/") else {
+                return ControlResponse(failure: "Name the received link to open.", exitCode: 64)
+            }
+            let device = String(rowID[..<slash]), id = String(rowID[rowID.index(after: slash)...])
+            let refusal = await withCheckedContinuation { (done: CheckedContinuation<String?, Never>) in
+                if !panel.loop.enqueue({ panel.sender.open(deviceID: device, id: id) { done.resume(returning: $0) } }) { done.resume(returning: "Desktop closed.") }
+            }
+            if let refusal { return ControlResponse(failure: refusal) }
+            return await result(action, panel) {}
+        case "open-there":
+            return await openThere(arguments, panel)
         case "remove":
-            let selected = await panel.loop.perform { panel.view.selectedDevice }
+            guard let selected = await panel.loop.perform({ panel.view.selectedDevice }) else { return ControlResponse(failure: "Desktop closed.") }
             let device: PanelDevice
             switch await target(arguments["device"], runtime: panel.runtime, selected: selected, missing: "No paired device has that id or name.") {
             case .success(let found): device = found
             case .failure(let refusal): return await refuse(refusal, panel)
             }
             let outcome = await withCheckedContinuation { (done: CheckedContinuation<Result<Void, SendRefusal>, Never>) in
-                GLib.idle { panel.sender.remove(deviceID: device.id, name: device.name) { done.resume(returning: $0) } }
+                if !panel.loop.enqueue({ panel.sender.remove(deviceID: device.id, name: device.name) { done.resume(returning: $0) } }) { done.resume(returning: .failure(SendRefusal(message: "Desktop closed."))) }
             }
             if case .failure(let refusal) = outcome { return ControlResponse(failure: refusal.message) }
             return await result(action, panel) {}
@@ -121,14 +135,14 @@ enum PanelActionArguments {
             return await result(action, panel) {}
         case "pair-copy-code":
             let copied = await panel.loop.perform { panel.pairing.copyCode() }
-            return copied ? await result(action, panel) {} : ControlResponse(failure: "This device is not showing a code.")
+            return copied == true ? await result(action, panel) {} : ControlResponse(failure: "This device is not showing a code.")
         case "set":
             guard let name = arguments["key"], let key = PanelSettings.Key(rawValue: name.replacingOccurrences(of: "-", with: "_")) else {
                 return ControlResponse(failure: "Unknown setting. Use one of: \(PanelSettings.Key.allCases.map(\.rawValue).joined(separator: ", ")).", exitCode: 64)
             }
             let value = arguments["value"] ?? ""
             let refusal = await withCheckedContinuation { (done: CheckedContinuation<String?, Never>) in
-                GLib.idle { panel.settingsPage.set(key, value) { done.resume(returning: $0) } }
+                if !panel.loop.enqueue({ panel.settingsPage.set(key, value) { done.resume(returning: $0) } }) { done.resume(returning: "Desktop closed.") }
             }
             if let refusal { return ControlResponse(failure: refusal) }
             return await result(action, panel) {}
@@ -144,15 +158,15 @@ enum PanelActionArguments {
         if action == "send-clip", arguments["id"] == nil {
             // The newest item as the agent has it now, unless a clipboard row is selected; the
             // panel's own list may not have caught up with a copy made a moment ago.
-            let selected = await panel.loop.perform { panel.view.selectedRow().flatMap { $0.source == .clipboard ? $0.id : nil } }
+            guard let selected = await panel.loop.perform({ panel.view.selectedRow().flatMap { $0.source == .clipboard ? $0.id : nil } }) else { return ControlResponse(failure: "Desktop closed.") }
             let newest = await PanelController.request([ClipboardItem].self, "clip.list", panel.runtime)?.first
             if let id = selected ?? newest?.id { arguments["id"] = id }
-            if let newest, !(await panel.loop.perform { panel.items.contains { $0.id == newest.id } }) {
+            if let newest, (await panel.loop.perform { panel.items.contains { $0.id == newest.id } }) != true {
                 await panel.loop.perform { panel.items.insert(newest, at: 0) }
             }
         }
         let request = arguments
-        let selected = await panel.loop.perform { panel.view.selectedDevice }
+        guard let selected = await panel.loop.perform({ panel.view.selectedDevice }) else { return ControlResponse(failure: "Desktop closed.") }
         let device: PanelDevice
         switch await target(request["device"] ?? request["device_id"], runtime: panel.runtime, selected: selected,
                             missing: "No paired device. Pair one first.") {
@@ -160,7 +174,7 @@ enum PanelActionArguments {
         case .failure(let refusal): return await refuse(refusal, panel)
         }
         let outcome = await withCheckedContinuation { (done: CheckedContinuation<Result<SendBatch, SendRefusal>, Never>) in
-            GLib.idle {
+            if !panel.loop.enqueue({
                 let keep = request["keep"].map { $0 != "false" } ?? !panel.extras.dontKeep
                 let payload: PanelPayload?
                 switch action {
@@ -195,7 +209,34 @@ enum PanelActionArguments {
                     requests = [request]
                 }
                 panel.sender.start(requests, to: device, clearing: payload) { done.resume(returning: .success($0)) }
-            }
+            }) { done.resume(returning: .failure(SendRefusal(message: "Desktop closed."))) }
+        }
+        return await respond(action, outcome, panel)
+    }
+
+    /// "Open on <device>": `url`, or the link in the field, which is emptied once the send is
+    /// under way, as the button does.
+    private static func openThere(_ arguments: [String: String], _ panel: PanelController) async -> ControlResponse {
+        let action = "open-there"
+        let given = arguments["url"]
+        var field: String?
+        if given == nil { field = await panel.loop.perform { panel.view.fieldText } }
+        guard let text = given ?? field,
+              let url = LinkNormalizer.normalize(text.trimmingCharacters(in: .whitespacesAndNewlines)) else {
+            return ControlResponse(failure: Sender.notOneLink)
+        }
+        guard let selected = await panel.loop.perform({ panel.view.selectedDevice }) else { return ControlResponse(failure: "Desktop closed.") }
+        let device: PanelDevice
+        switch await target(arguments["device"] ?? arguments["device_id"], runtime: panel.runtime, selected: selected,
+                            missing: "No paired device. Pair one first.") {
+        case .success(let found): device = found
+        case .failure(let refusal): return await refuse(refusal, panel)
+        }
+        let outcome = await withCheckedContinuation { (done: CheckedContinuation<Result<SendBatch, SendRefusal>, Never>) in
+            if !panel.loop.enqueue({
+                let keep = arguments["keep"].map { $0 != "false" } ?? !panel.extras.dontKeep
+                panel.sender.openThere(url, on: device, keep: keep, clearingField: given == nil) { done.resume(returning: .success($0)) }
+            }) { done.resume(returning: .failure(SendRefusal(message: "Desktop closed."))) }
         }
         return await respond(action, outcome, panel)
     }
@@ -296,6 +337,7 @@ enum PanelActionArguments {
             return ActionResult(action: action, transfers: transfers, outcomes: outcomes, attachments: panel.extras.attachmentNames, copied: copied,
                                 message: panel.extras.message, state: panel.state())
         }
+        guard let value else { return ControlResponse(failure: "Desktop closed.") }
         return (try? ControlResponse(value: value)) ?? ControlResponse(error: .storage)
     }
 }

@@ -35,6 +35,17 @@ public struct TailcatKeys: Sendable, Hashable, CustomStringConvertible, CustomDe
         return TailcatKeys(privateKey: privateKey, publicKey: publicKey, presharedKey: presharedKey)
     }
 
+    /// Public node identity attested by a PSK-bearing address, as read by the native parser.
+    public static func serverPublicKey(in address: String) -> String? {
+        guard !address.utf8.contains(0) else { return nil }
+        var bytes = Array(address.utf8CString), out: UnsafeMutablePointer<CChar>?
+        let status = bytes.withUnsafeMutableBufferPointer { tc_address_parse($0.baseAddress, &out, nil) }
+        guard let json = takeCString(out), status == statusOK,
+              let object = try? JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any],
+              object["has_preshared_key"] as? Bool == true else { return nil }
+        return object["public_key"] as? String
+    }
+
     var secrets: [String] { [privateKey, presharedKey] }
 
     public var description: String { "TailcatKeys(<redacted>)" }

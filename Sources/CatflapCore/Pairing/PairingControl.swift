@@ -1,4 +1,12 @@
 import Foundation
+import Synchronization
+
+/// Per-operation truth, readable by the response guard without a queued Store hop.
+final class UnpairProgress: Sendable {
+    private let removal = Mutex(false)
+    var removed: Bool { removal.withLock { $0 } }
+    func recordRemoval() { removal.withLock { $0 = true } }
+}
 
 /// The result of `unpair`, as the command line reads it.
 public struct UnpairResult: Codable, Sendable {
@@ -22,6 +30,12 @@ extension PairingService {
         await runtime.provide(peers)
         await runtime.provide(service)
         await runtime.register("pair.start") { _ in await respond { try await service.start() } }
+        await runtime.register("pair.start-managed") { request in
+            await respond {
+                guard let recipient = request.arguments["recipient"] else { throw PairingError.invalidRecipient }
+                return try await service.start(recipient: recipient)
+            }
+        }
         await runtime.register("pair.join") { request in
             await respond { try await service.join(code: request.arguments["code"] ?? "") }
         }
@@ -41,16 +55,21 @@ extension PairingService {
         await runtime.register("unpair") { request in
             await respond {
                 let device = try await service.resolve(request.arguments["device"] ?? "")
-                let work = Task<Bool, Error> { try await peers.unpair(deviceID: device.id) }
+                let progress = UnpairProgress()
+                let work = Task<Bool, Error> { try await peers.unpair(deviceID: device.id, progress: progress) }
                 // Answer within the control channel's limit; a slow restart goes on.
                 switch await awaitAtMost(.seconds(4), work) {
                 case .success(let running)?:
                     return UnpairResult(removed: device.id, name: device.name, serverRunning: running, state: "done")
                 case .failure?:
-                    let remaining = try await runtime.store.devices().contains { $0.id == device.id }
-                    throw ControlFailure(remaining ? "Could not remove the device."
+                    throw ControlFailure(!progress.removed ? "Could not remove the device."
                         : "Removed \(device.name), but the server for the remaining devices did not start.")
                 case nil:
+                    // The four-second guard can now expire during consent drainage, not
+                    // only a server restart. Never claim removal while its row remains.
+                    if !progress.removed {
+                        throw ControlFailure("Removal is still in progress. Check devices before retrying.")
+                    }
                     return UnpairResult(removed: device.id, name: device.name, serverRunning: nil, state: "restarting")
                 }
             }

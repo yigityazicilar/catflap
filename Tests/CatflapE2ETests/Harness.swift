@@ -11,6 +11,23 @@ import Darwin
 private final class HarnessBundleMarker: NSObject {}
 #endif
 
+/// The `catflap` executable built beside the test bundle, or the one `CATFLAP_EXECUTABLE` names.
+func harnessCatflapExecutable() throws -> URL {
+    if let override = ProcessInfo.processInfo.environment["CATFLAP_EXECUTABLE"] { return URL(fileURLWithPath: override) }
+    #if os(macOS)
+    // XCTest launches through a system runner, not the test bundle executable.
+    var directory = Bundle(for: HarnessBundleMarker.self).bundleURL
+    #else
+    var directory = URL(fileURLWithPath: CommandLine.arguments[0]).deletingLastPathComponent()
+    #endif
+    for _ in 0..<6 {
+        let candidate = directory.appendingPathComponent("catflap")
+        if FileManager.default.isExecutableFile(atPath: candidate.path) { return candidate }
+        directory.deleteLastPathComponent()
+    }
+    throw HarnessError.executableMissing
+}
+
 enum HarnessError: Error { case executableMissing, startupFailed, commandTimedOut, exitStatusLost, outputNotClosed }
 struct CommandResult {
     let code: Int32
@@ -129,24 +146,7 @@ final class AgentHarness {
         self.environment = environment
         dataDirectory = FileManager.default.temporaryDirectory.appendingPathComponent("ce-" + UUID().uuidString.prefix(8))
         try FileManager.default.createDirectory(at: dataDirectory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        if let override = ProcessInfo.processInfo.environment["CATFLAP_EXECUTABLE"] {
-            executable = URL(fileURLWithPath: override)
-        } else {
-            #if os(macOS)
-            // XCTest launches through a system runner, not the test bundle executable.
-            var directory = Bundle(for: HarnessBundleMarker.self).bundleURL
-            #else
-            var directory = URL(fileURLWithPath: CommandLine.arguments[0]).deletingLastPathComponent()
-            #endif
-            var found: URL?
-            for _ in 0..<6 {
-                let candidate = directory.appendingPathComponent("catflap")
-                if FileManager.default.isExecutableFile(atPath: candidate.path) { found = candidate; break }
-                directory.deleteLastPathComponent()
-            }
-            guard let found else { throw HarnessError.executableMissing }
-            executable = found
-        }
+        executable = try harnessCatflapExecutable()
     }
     deinit { stop(); try? eraseIdentity(); try? FileManager.default.removeItem(at: dataDirectory) }
     @discardableResult

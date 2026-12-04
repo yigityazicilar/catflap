@@ -284,6 +284,7 @@ public final class ControlServer: Sendable {
     /// The largest request frame read, `LocalSocket.maxFrame` but in tests, which lower it to
     /// reach the refusal of a frame too large without sending 40 MiB.
     private let frameLimit: Int
+    private let requestWait: Duration
     private struct State: Sendable {
         var started = false
         var stopped = false
@@ -328,8 +329,11 @@ public final class ControlServer: Sendable {
     public convenience init(paths: AgentPaths, lock: AgentLock) throws {
         try self.init(paths: paths, lock: lock, byteBudget: Self.defaultByteBudget)
     }
-    init(paths: AgentPaths, lock: AgentLock, byteBudget: Int, frameLimit: Int? = nil) throws {
+    /// `requestWait` is how long a connection may take to send its request; tests that hold
+    /// many silent connections at once lengthen it so a slow runner cannot time them out.
+    init(paths: AgentPaths, lock: AgentLock, byteBudget: Int, frameLimit: Int? = nil, requestWait: Duration = .seconds(5)) throws {
         folderLock = Mutex<AgentLock?>(lock); url = paths.socket; self.byteBudget = byteBudget
+        self.requestWait = requestWait
         self.frameLimit = frameLimit ?? LocalSocket.maxFrame
         let descriptor = try LocalSocket.create()
         var wake = [Int32](repeating: -1, count: 2)
@@ -455,7 +459,7 @@ public final class ControlServer: Sendable {
                     workers.leave()
                 }
                 do {
-                    let request = try ControlJSON.decoder.decode(ControlRequest.self, from: LocalSocket.readFrame(client, limit: self.frameLimit) { self.hold($0, &holding) })
+                    let request = try ControlJSON.decoder.decode(ControlRequest.self, from: LocalSocket.readFrame(client, limit: self.frameLimit, wait: self.requestWait) { self.hold($0, &holding) })
                     // The frame itself is gone once decoded.
                     if !holding.reserved { self.release(&holding) }
                     let task = Task {

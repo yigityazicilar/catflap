@@ -47,6 +47,8 @@ public struct PairHello: WireMessage, Equatable {
     public var deviceID: String
     public var name: String
     public var clientKey: String
+    /// Managed pairings commit to the permanent server before its address is disclosed.
+    public var serverKey: String? = nil
     /// A fresh X25519 public key made for this pairing only (raw, base64).
     public var exchangeKey: String
     public var build: String
@@ -57,7 +59,7 @@ public struct PairHello: WireMessage, Equatable {
     }
     enum CodingKeys: String, CodingKey {
         case v, name, build, nonce
-        case deviceID = "device_id", clientKey = "client_key", exchangeKey = "exchange_key"
+        case serverKey = "server_key", deviceID = "device_id", clientKey = "client_key", exchangeKey = "exchange_key"
     }
     var isWellFormed: Bool {
         !deviceID.isEmpty && deviceID.utf8.count <= 128 && !name.isEmpty && name.utf8.count <= 256

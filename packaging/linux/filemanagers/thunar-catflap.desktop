@@ -1,0 +1,6 @@
+[Desktop Entry]
+Type=Application
+Name=Send with Catflap
+Icon=io.github.yigityazicilar.Catflap
+Exec=catflap ui invoke attach %F
+Terminal=false

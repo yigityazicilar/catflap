@@ -139,14 +139,16 @@ final class ActionsSession {
     @discardableResult
     func run(_ path: String, _ arguments: [String], seconds: TimeInterval = 15, allowFailure: Bool = false) throws -> Data {
         let output = root.appendingPathComponent("output-" + UUID().uuidString)
+        let errors = root.appendingPathComponent("errors-" + UUID().uuidString)
         _ = FileManager.default.createFile(atPath: output.path, contents: nil)
-        defer { try? FileManager.default.removeItem(at: output) }
+        _ = FileManager.default.createFile(atPath: errors.path, contents: nil)
+        defer { try? FileManager.default.removeItem(at: output); try? FileManager.default.removeItem(at: errors) }
         let child = Process()
         child.executableURL = URL(fileURLWithPath: path)
         child.arguments = arguments
         child.environment = environment
         child.standardOutput = try FileHandle(forWritingTo: output)
-        child.standardError = FileHandle.nullDevice
+        child.standardError = try FileHandle(forWritingTo: errors)
         child.standardInput = FileHandle.nullDevice
         try child.run()
         if !wait(child, seconds: seconds) {
@@ -155,7 +157,11 @@ final class ActionsSession {
             throw ActionsTestError.timedOut(([path] + arguments.prefix(3)).joined(separator: " "))
         }
         guard allowFailure || child.terminationStatus == 0 else {
-            throw ActionsTestError.commandFailed(([path] + arguments.prefix(3)).joined(separator: " "))
+            // Test fixtures only: the command's own words say why, which a bare name cannot.
+            let said = [output, errors].map { (try? String(contentsOf: $0, encoding: .utf8)) ?? "" }
+                .map { String($0.suffix(600)).trimmingCharacters(in: .whitespacesAndNewlines) }
+            throw ActionsTestError.commandFailed(([path] + arguments.prefix(3)).joined(separator: " ")
+                + " exited \(child.terminationStatus); stdout: \(said[0]); stderr: \(said[1])")
         }
         return try Data(contentsOf: output)
     }
@@ -183,6 +189,17 @@ final class ActionsSession {
     func unreadable() throws -> [String]? {
         let object = try JSONSerialization.jsonObject(with: catflap(["ui", "state"])) as? [String: Any]
         return object?["unreadable"] as? [String]
+    }
+
+    /// Both sides' file transfers in one line, for a failure message: what was sent, where it
+    /// stands and why, and what arrived. Names and sizes only, never contents.
+    func transferTrail() -> String {
+        func rows(_ peer: Bool) -> String {
+            guard let list = try? history(peer: peer) else { return "unreadable" }
+            return list.filter { $0.kind == "file" }.map { "\($0.direction) \($0.targetName ?? "?") \($0.status) \($0.error ?? "")" }
+                .joined(separator: "; ")
+        }
+        return "panel agent: [\(rows(false))] peer: [\(rows(true))]"
     }
 
     func history(peer: Bool = false) throws -> [TransferRecord] {

@@ -12,6 +12,8 @@ final class PairingFlow {
     /// The refusal of the last command, if it was refused.
     private(set) var message: String?
     var onChange: (() -> Void)?
+    /// Follow's authority; the code goes on the clipboard under a lease like any other Copy.
+    var follow: FollowService?
     private var poller: Task<Void, Never>?
 
     init(runtime: AgentRuntime) { self.runtime = runtime }
@@ -35,8 +37,11 @@ final class PairingFlow {
     /// private pasteboard instead, so other tests' copies cannot get in between.
     func copyCode(to board: NSPasteboard = .general) -> Bool {
         guard let code = status.code, status.state == .waiting else { return false }
-        PasteboardWriter.write(text: code, concealed: true, to: board)
-        return true
+        guard let lease = follow?.admitLocalCopy() else {
+            PasteboardWriter.write(text: code, concealed: true, to: board)
+            return true
+        }
+        return lease.commit { PasteboardWriter.write(text: code, concealed: true, to: board) } == .committed
     }
 
     private func run(_ command: String, _ arguments: [String: String] = [:]) {

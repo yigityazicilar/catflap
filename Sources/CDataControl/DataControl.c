@@ -39,6 +39,7 @@ struct cf_dc {
     struct offer *selection;
     uint32_t manager_name, seat_name;
     int wake[2], changed, failed;
+    uint64_t selection_serial;
     atomic_int cancelled;
 };
 static void free_offer(struct offer *o) {
@@ -82,6 +83,7 @@ static void selection(void *data, struct ext_data_control_device_v1 *device, str
     /* The protocol asks the client to destroy the selection this one replaces. */
     if (c->selection && c->selection != next) free_offer(c->selection);
     c->selection = next;
+    ++c->selection_serial;
     c->changed = 1;
 }
 static void finished(void *data, struct ext_data_control_device_v1 *device) {
@@ -253,6 +255,12 @@ int cf_dc_receive(cf_dc *c, const char *mime, uint8_t *bytes, size_t capacity, s
     result = 1;
 end:
     close(p[0]); return result;
+}
+uint64_t cf_dc_selection_serial(cf_dc *c) { return c->selection_serial; }
+int cf_dc_receive_for_serial(cf_dc *c, uint64_t serial, const char *mime, uint8_t *bytes, size_t capacity, size_t *length) {
+    if (serial != c->selection_serial) { *length = 0; return -1; }
+    int result = cf_dc_receive(c, mime, bytes, capacity, length);
+    return serial == c->selection_serial ? result : -1;
 }
 void cf_dc_cancel(cf_dc *c) {
     atomic_store(&c->cancelled, 1);

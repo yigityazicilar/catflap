@@ -21,7 +21,7 @@ struct EraseIdentity: ParsableCommand {
     func run() throws {
         do {
             let paths = try AgentPaths(directory: URL(fileURLWithPath: dataDir))
-            let lock = try AgentLock(paths: paths)
+            let lock = try AgentLock(paths: paths, settle: AgentLock.offlineSettle)
             try IdentityStore(paths: paths).erase()
             withExtendedLifetime(lock) {}
         } catch {

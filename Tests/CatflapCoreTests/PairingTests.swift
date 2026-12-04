@@ -108,7 +108,7 @@ struct PairingTests {
             let parsed = PairingCode(text)
             let code = try #require(parsed)
             let stranger = try TailcatClient(address: code.address,
-                key: TailcatKeys(privateKey: code.clientKey, publicKey: "", presharedKey: ""))
+                key: TailcatKeys(privateKey: code.clientKey, publicKey: "", presharedKey: ""), relay: nil)
             do {
                 let silent = try await Dialer.dial(stranger, port: PairingProtocol.port, timeout: .seconds(10))
                 try await waitPastPairingExpiry(waiting)
@@ -183,7 +183,7 @@ struct PairingTests {
             let text = try #require(started.code)
             let code = try #require(PairingCode(text))
             let stranger = try TailcatClient(address: code.address,
-                                             key: TailcatKeys(privateKey: code.clientKey, publicKey: "", presharedKey: ""))
+                                             key: TailcatKeys(privateKey: code.clientKey, publicKey: "", presharedKey: ""), relay: nil)
             // One connection that ends without a byte, then one that stays silent past the deadline.
             let ended = try await Dialer.dial(stranger, port: PairingProtocol.port, timeout: .seconds(30))
             try await ended.closeWrite(timeout: .seconds(5))
